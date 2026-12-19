@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -53,7 +54,8 @@ class TranslateService : AccessibilityService() {
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
     }
 
-    private data class Src(val rect: Rect, val text: String)
+    // anchor: 접근성 칸 위치(스크롤 따라가기용, 접근성 글자만)
+    private data class Src(val rect: Rect, val text: String, val anchor: Rect? = null)
 
     private lateinit var wm: WindowManager
     private lateinit var overlay: OverlayView
@@ -62,7 +64,7 @@ class TranslateService : AccessibilityService() {
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val handler = Handler(Looper.getMainLooper())
-    private val rerun = Runnable { translateScreen(manual = false) }
+    private val rerun = Runnable { translateScreen(manual = false, keep = true) }
     private val recognizer by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
     private var job: Job? = null
     private var on = false
@@ -186,7 +188,7 @@ class TranslateService : AccessibilityService() {
                 if (inTarget) schedule() else clear()
             }
             // 배너·글자 흐름 같은 작은 자동 스크롤은 무시하고, 사용자가 큰 목록을 넘길 때만
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && isBigScroll(e)) schedule()
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on && isBigScroll(e)) e.source?.let { followScroll(it) }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS) checkPageChanged()
         }
     }
@@ -195,6 +197,31 @@ class TranslateService : AccessibilityService() {
         val src = e.source ?: return false
         val r = Rect().also { src.getBoundsInScreen(it) }
         return r.height() >= screenH * 0.4f
+    }
+
+    /**
+     * 큰 목록 스크롤: 이미 그린 번역 상자를 목록이 움직인 만큼 옮김(목록 밖 상단·하단 탭은 그대로).
+     * 움직임 = 번역해 둔 접근성 글자들이 지금 어디 있는지의 가운데값. 멈추면 지우지 않고 새로 보인 부분까지 다시 번역.
+     */
+    private fun followScroll(src: AccessibilityNodeInfo) {
+        job?.cancel()
+        val box = Rect().also { src.getBoundsInScreen(it) }
+        val items = overlay.shown
+        val now = collectNodes(src).groupBy { it.text }.filterValues { it.size == 1 }.mapValues { it.value[0].rect }
+        val keyCount = items.groupingBy { it.key }.eachCount()
+        val moves = items.filter { it.key != null && keyCount[it.key] == 1 && box.contains(it.rect.centerX(), it.rect.centerY()) }
+            .mapNotNull { it -> now[it.key]?.let { r -> (r.left - it.anchor!!.left) to (r.top - it.anchor.top) } }
+        if (moves.isEmpty()) { schedule(); return } // 따라갈 기준이 없으면 예전처럼 지우고 다시 번역
+        val dx = moves.map { it.first }.sorted()[moves.size / 2]
+        val dy = moves.map { it.second }.sorted()[moves.size / 2]
+        overlay.show(items.mapNotNull { it ->
+            if (!box.contains(it.rect.centerX(), it.rect.centerY())) return@mapNotNull it
+            val r = Rect(it.rect).apply { offset(dx, dy) }
+            if (!box.contains(r.centerX(), r.centerY())) null // 목록 밖으로 나감
+            else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(dx, dy) } })
+        })
+        handler.removeCallbacks(rerun)
+        handler.postDelayed(rerun, 700)
     }
 
     /** 자동 모드: 같은 창 안에서 페이지가 바뀐 경우(탭 이동 등) 글자 구성이 크게 바뀌면 다시 번역. */
@@ -229,9 +256,10 @@ class TranslateService : AccessibilityService() {
             .sortedByDescending { it.layer }
             .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in TARGETS } }
 
-    private fun translateScreen(manual: Boolean) {
+    /** keep: 지금 상자를 둔 채 새 번역으로 바꿔 끼움(스크롤 뒤). */
+    private fun translateScreen(manual: Boolean, keep: Boolean = false) {
         job?.cancel()
-        overlay.show(emptyList())
+        if (!keep) overlay.show(emptyList())
         button.text = "…"
         job = scope.launch {
             try {
@@ -248,17 +276,23 @@ class TranslateService : AccessibilityService() {
                     status("번역 모델 준비됨", toast = true)
                     button.text = "…"
                 }
-                delay(80) // 지운 오버레이가 캡처에 안 찍히게
-                val shot = screenshot()
+                overlay.visibility = View.INVISIBLE // 번역 상자가 캡처에 안 찍히게
+                val shot = try { delay(80); screenshot() } finally { overlay.visibility = View.VISIBLE }
                 val root = targetRoot()
                 val nodes = root?.let { collectNodes(it) }.orEmpty()
                 shownTexts = nodes.map { it.text }.toSet()
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
                     ?: ", 캡처 실패(코드 ${shot.error})"
-                val ocr = shot.bmp?.let { ocrLines(it) }.orEmpty()
-                val srcs = merge(nodes, ocr, hasShot = shot.bmp != null)
+                val bmp = shot.bmp
+                val (ocr, srcs, bgs) = try {
+                    val ocr = bmp?.let { ocrLines(it) }.orEmpty()
+                    val srcs = merge(nodes, ocr, hasShot = bmp != null)
+                    Triple(ocr, srcs, srcs.map { s -> bmp?.let { bgColor(it, s.rect) } ?: Color.WHITE })
+                } finally {
+                    bmp?.recycle()
+                }
                 val items = ArrayList<OverlayView.Item>()
-                addTranslated(srcs, items)
+                addTranslated(srcs, bgs, items, progressive = overlay.shown.isEmpty())
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
                 status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}$capture",
                     toast = manual && items.isEmpty())
@@ -273,15 +307,36 @@ class TranslateService : AccessibilityService() {
         }
     }
 
-    /** 번역하면서 8개마다 바로 보여 줌. */
-    private suspend fun addTranslated(src: List<Src>, out: MutableList<OverlayView.Item>) {
+    /** 번역해서 보여 줌. progressive(빈 화면)면 8개마다 바로, 아니면 다 끝난 뒤 한 번에 바꿔 끼움. */
+    private suspend fun addTranslated(src: List<Src>, bgs: List<Int>, out: MutableList<OverlayView.Item>, progressive: Boolean) {
         src.forEachIndexed { i, s ->
-            out.add(OverlayView.Item(s.rect, Zh2Ko.translate(s.text)))
-            if (i % 8 == 7 || i == src.lastIndex) {
+            out.add(OverlayView.Item(s.rect, Zh2Ko.translate(s.text), bgs[i], s.anchor?.let { s.text }, s.anchor))
+            if ((progressive && i % 8 == 7) || i == src.lastIndex) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 overlay.show(out.toList())
             }
         }
+        if (src.isEmpty()) overlay.show(emptyList())
+    }
+
+    /** 상자 테두리 바로 바깥에서 가장 많은 색 = 원문 주변 배경색. */
+    private fun bgColor(bmp: Bitmap, r: Rect): Int {
+        val m = (3 * resources.displayMetrics.density).toInt()
+        val o = Rect(r.left - m, r.top - m, r.right + m, r.bottom + m)
+        if (!o.intersect(0, 0, bmp.width - 1, bmp.height - 1)) return Color.WHITE
+        val counts = HashMap<Int, IntArray>() // 비슷한 색 묶음 → [개수, R합, G합, B합]
+        for (i in 0..12) {
+            val x = o.left + o.width() * i / 12
+            val y = o.top + o.height() * i / 12
+            for ((px, py) in listOf(x to o.top, x to o.bottom, o.left to y, o.right to y)) {
+                val c = bmp.getPixel(px, py)
+                val k = (Color.red(c) shr 4 shl 8) or (Color.green(c) shr 4 shl 4) or (Color.blue(c) shr 4)
+                val a = counts.getOrPut(k) { IntArray(4) }
+                a[0]++; a[1] += Color.red(c); a[2] += Color.green(c); a[3] += Color.blue(c)
+            }
+        }
+        val b = counts.values.maxBy { it[0] }
+        return Color.rgb(b[1] / b[0], b[2] / b[0], b[3] / b[0])
     }
 
     private fun status(msg: String, toast: Boolean) {
@@ -329,13 +384,13 @@ class TranslateService : AccessibilityService() {
             }
             if (mine.isEmpty()) {
                 // OCR이 못 찾은 글자: 칸이 작아 위치를 믿을 만할 때만 칸 자리에 그림
-                if (!hasShot || n.rect.height() <= maxNodeH) out.add(n)
+                if (!hasShot || n.rect.height() <= maxNodeH) out.add(n.copy(anchor = n.rect))
                 continue
             }
             mine.forEach { used[it] = true }
             val groups = lineGroups(mine.map { ocr[it] })
             if (groups.size == 1) {
-                out.add(Src(Rect(groups[0][0].rect).apply { groups[0].forEach { union(it.rect) } }, n.text))
+                out.add(Src(Rect(groups[0][0].rect).apply { groups[0].forEach { union(it.rect) } }, n.text, n.rect))
             } else {
                 out.addAll(groups.flatten()) // 칸 하나에 떨어진 글자 여러 곳: 줄마다 따로
             }
@@ -395,8 +450,6 @@ class TranslateService : AccessibilityService() {
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         emptyList()
-    } finally {
-        bmp.recycle()
     }
 
     override fun onInterrupt() {}

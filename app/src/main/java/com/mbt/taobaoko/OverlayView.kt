@@ -2,6 +2,7 @@ package com.mbt.taobaoko
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.text.StaticLayout
@@ -12,13 +13,16 @@ import kotlin.math.min
 
 /** 번역문을 원래 중국어 위치에 덮어 그림. 터치는 아래 앱으로 그대로 통과. */
 class OverlayView(ctx: Context) : View(ctx) {
-    data class Item(val rect: Rect, val text: String)
+    // bg: 원문 주변 배경색. key·anchor: 스크롤 따라가기용(접근성 글자와 그 칸 위치)
+    data class Item(val rect: Rect, val text: String, val bg: Int = Color.WHITE, val key: String? = null, val anchor: Rect? = null)
 
     private var items = emptyList<Item>()
     private val dp = resources.displayMetrics.density
-    private val bg = Paint().apply { color = 0xFFFFFFFF.toInt() } // 불투명: 원문이 비치지 않게
+    private val bg = Paint() // 불투명: 원문이 비치지 않게
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF111111.toInt() }
     private val loc = IntArray(2)
+
+    val shown get() = items
 
     fun show(list: List<Item>) {
         items = list
@@ -38,6 +42,8 @@ class OverlayView(ctx: Context) : View(ctx) {
         val minSize = 7 * dp
         val pad = (2 * dp).toInt()
         for (it in items) {
+            bg.color = it.bg or 0xFF000000.toInt()
+            tp.color = if (Color.luminance(it.bg) > 0.5f) 0xFF111111.toInt() else Color.WHITE // 배경에 맞춰 읽히는 글자색
             val r = Rect(it.rect).apply { inset(-pad, -pad) } // 원문 글자 가장자리까지 가림
             val w = max(r.width(), (24 * dp).toInt())
             // 한 줄이 상자 높이에 꽉 차는 크기부터, 상자에 들어갈 때까지 줄임
