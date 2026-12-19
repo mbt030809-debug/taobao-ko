@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">타오바오 번역</string>
+    <string name="service_desc">타오바오·징동 화면의 중국어를 읽어 한국어 번역을 화면 위에 겹쳐 보여 줍니다. 화면 글자와 그림 속 글자를 읽고, 번역은 폰 안에서만 합니다.</string>
+</resources>
