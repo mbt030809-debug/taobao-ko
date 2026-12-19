@@ -1,7 +1,9 @@
 package com.mbt.taobaoko
 
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.tasks.await
@@ -14,14 +16,26 @@ object Zh2Ko {
             .setTargetLanguage(TranslateLanguage.KOREAN)
             .build()
     )
+    private var ready = false
 
     // 같은 문구 반복 번역 방지 (최근 2000개)
     private val cache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 2000
     }
 
+    /** 중국어·한국어 모델이 폰에 받아져 있는지. */
+    suspend fun isReady(): Boolean {
+        if (ready) return true
+        val have = RemoteModelManager.getInstance()
+            .getDownloadedModels(TranslateRemoteModel::class.java).await()
+            .map { it.language }
+        ready = TranslateLanguage.CHINESE in have && TranslateLanguage.KOREAN in have
+        return ready
+    }
+
     suspend fun download() {
         translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        ready = true
     }
 
     suspend fun translate(text: String): String {

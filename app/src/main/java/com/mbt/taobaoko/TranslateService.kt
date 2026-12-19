@@ -48,6 +48,7 @@ class TranslateService : AccessibilityService() {
         // 버튼이 뜨는 앱: 타오바오, 징동
         val TARGETS = setOf("com.taobao.taobao", "com.jingdong.app.mall")
         @Volatile var running = false
+        @Volatile var lastStatus = "아직 실행 기록 없음" // 앱 첫 화면에 표시
         const val PREFS = "settings"
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
     }
@@ -57,6 +58,7 @@ class TranslateService : AccessibilityService() {
     private lateinit var wm: WindowManager
     private lateinit var overlay: OverlayView
     private lateinit var button: TextView
+    private lateinit var buttonLp: WindowManager.LayoutParams
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val handler = Handler(Looper.getMainLooper())
@@ -67,8 +69,9 @@ class TranslateService : AccessibilityService() {
     private var inTarget = false
     private var shownTexts = emptySet<String>() // 지금 번역해 둔 화면의 글자들 (화면 바뀜 감지용)
     private var lastCheck = 0L
-    private val screenH get() = resources.displayMetrics.heightPixels
-    private val screenW get() = resources.displayMetrics.widthPixels
+    // 실제 화면 크기 (displayMetrics는 접이식 등에서 실제와 달라 버튼이 화면 밖에 걸렸음)
+    private val screenH get() = wm.currentWindowMetrics.bounds.height()
+    private val screenW get() = wm.currentWindowMetrics.bounds.width()
 
     override fun onServiceConnected() {
         running = true
@@ -134,8 +137,19 @@ class TranslateService : AccessibilityService() {
             }
             true
         }
+        buttonLp = lp
         wm.addView(button, lp)
         paintButton()
+    }
+
+    /** 화면 크기가 바뀌어도(접기·회전) 버튼이 화면 밖에 걸리지 않게. */
+    private fun keepButtonOnScreen() {
+        val x = buttonLp.x.coerceIn(0, screenW - buttonLp.width)
+        val y = buttonLp.y.coerceIn(0, screenH - buttonLp.height)
+        if (x != buttonLp.x || y != buttonLp.y) {
+            buttonLp.x = x; buttonLp.y = y
+            wm.updateViewLayout(button, buttonLp)
+        }
     }
 
     private fun paintButton() {
@@ -165,6 +179,7 @@ class TranslateService : AccessibilityService() {
                 if (nowTarget != inTarget) {
                     inTarget = nowTarget
                     button.visibility = if (inTarget) View.VISIBLE else View.GONE
+                    if (inTarget) keepButtonOnScreen()
                     if (inTarget && prefs.getBoolean(KEY_AUTO, true)) on = true
                     paintButton()
                 }
@@ -220,6 +235,19 @@ class TranslateService : AccessibilityService() {
         button.text = "…"
         job = scope.launch {
             try {
+                if (!Zh2Ko.isReady()) {
+                    button.text = "↓"
+                    status("번역 모델 받는 중 (처음 한 번, 수십 MB)", toast = true)
+                    try {
+                        Zh2Ko.download()
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        status("번역 모델 받기 실패: 인터넷 확인 (${e.message})", toast = true)
+                        return@launch
+                    }
+                    status("번역 모델 준비됨", toast = true)
+                    button.text = "…"
+                }
                 delay(80) // 지운 오버레이가 캡처에 안 찍히게
                 val shot = screenshot()
                 val root = targetRoot()
@@ -230,19 +258,15 @@ class TranslateService : AccessibilityService() {
                 val ocr = shot.bmp?.let { ocrLines(it) }.orEmpty()
                     .filter { o -> nodes.none { it.rect.contains(o.rect.centerX(), o.rect.centerY()) } }
                 addTranslated(ocr, items)
-                if (manual && items.isEmpty()) {
-                    val why = when {
-                        root == null -> "대상 앱 화면을 못 읽음"
-                        shot.bmp == null -> "글자 0개, 화면 캡처 실패(코드 ${shot.error})"
-                        else -> "글자 0개, 그림 글자 0개"
-                    }
-                    toast("중국어를 못 찾았어요: $why")
-                }
+                val capture = if (shot.bmp == null) ", 캡처 실패(코드 ${shot.error})" else ""
+                val app = root?.packageName ?: "대상 앱 창 못 찾음"
+                status("$app: 글자 ${nodes.size} · 그림 글자 ${ocr.size} 번역$capture",
+                    toast = manual && items.isEmpty())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                toast("번역 실패: 앱에서 [번역 모델 받기]를 먼저 해 주세요 (${e.javaClass.simpleName})")
-                on = false; paintButton(); overlay.show(emptyList())
+                status("번역 실패: ${e.javaClass.simpleName} ${e.message}", toast = true)
+                overlay.show(emptyList())
             } finally {
                 button.text = "한"
             }
@@ -260,7 +284,10 @@ class TranslateService : AccessibilityService() {
         }
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    private fun status(msg: String, toast: Boolean) {
+        lastStatus = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date()) + " " + msg
+        if (toast) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
 
     /** 화면에 보이는 중국어 글자 노드. 자식 글자를 다시 모아 담은 부모는 뺌. */
     private fun collectNodes(root: AccessibilityNodeInfo): List<Src> {
