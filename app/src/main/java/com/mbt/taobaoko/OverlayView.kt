@@ -16,7 +16,7 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private var items = emptyList<Item>()
     private val dp = resources.displayMetrics.density
-    private val bg = Paint().apply { color = 0xF2FFFFF0.toInt() }
+    private val bg = Paint().apply { color = 0xFFFFFFFF.toInt() } // 불투명: 원문이 비치지 않게
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF111111.toInt() }
     private val loc = IntArray(2)
 
@@ -27,7 +27,7 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private fun makeLayout(text: String, w: Int, size: Float): StaticLayout {
         tp.textSize = size
-        return StaticLayout.Builder.obtain(text, 0, text.length, tp, w).build()
+        return StaticLayout.Builder.obtain(text, 0, text.length, tp, w).setIncludePad(false).build()
     }
 
     override fun onDraw(c: Canvas) {
@@ -35,14 +35,16 @@ class OverlayView(ctx: Context) : View(ctx) {
         getLocationOnScreen(loc) // 화면 좌표 → 이 뷰 좌표
         c.save()
         c.translate(-loc[0].toFloat(), -loc[1].toFloat())
-        val minSize = 9 * dp
+        val minSize = 7 * dp
+        val pad = (2 * dp).toInt()
         for (it in items) {
-            val r = it.rect
-            val w = max(r.width(), (40 * dp).toInt())
-            var size = min(max(r.height() * 0.75f, minSize), 15 * dp)
+            val r = Rect(it.rect).apply { inset(-pad, -pad) } // 원문 글자 가장자리까지 가림
+            val w = max(r.width(), (24 * dp).toInt())
+            // 한 줄이 상자 높이에 꽉 차는 크기부터, 상자에 들어갈 때까지 줄임
+            var size = min(max(r.height() / 1.25f, minSize), 24 * dp)
             var l = makeLayout(it.text, w, size)
             while (l.height > r.height() && size > minSize) {
-                size -= dp
+                size = max(minSize, size * 0.9f)
                 l = makeLayout(it.text, w, size)
             }
             // 큰 영역(설명이 붙은 카드 등)은 글자 부분만 덮어 그림을 가리지 않게

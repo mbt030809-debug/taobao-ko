@@ -39,8 +39,8 @@ import kotlin.math.abs
 
 /**
  * 대상 앱(타오바오·징동)이 앞에 있을 때 '한' 버튼 표시. 번역 켜짐이면:
- *  1) 화면 캡처(그림 속 글자용) + 접근성으로 화면 글자·위치 읽기
- *  2) 글자 번역해 먼저 표시 → 그림 속 글자 OCR 번역 추가 표시
+ *  1) 화면 캡처 OCR(글자 실제 위치) + 접근성으로 화면 글자 읽기
+ *  2) 둘을 합쳐 같은 글자는 한 번만, OCR 줄 자리에 번역 표시
  * 사용자가 큰 목록을 스크롤하거나 화면이 바뀌면 지우고 0.7초 뒤 다시 번역.
  */
 class TranslateService : AccessibilityService() {
@@ -253,14 +253,14 @@ class TranslateService : AccessibilityService() {
                 val root = targetRoot()
                 val nodes = root?.let { collectNodes(it) }.orEmpty()
                 shownTexts = nodes.map { it.text }.toSet()
-                val items = ArrayList<OverlayView.Item>()
-                addTranslated(nodes, items)
+                val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
+                    ?: ", 캡처 실패(코드 ${shot.error})"
                 val ocr = shot.bmp?.let { ocrLines(it) }.orEmpty()
-                    .filter { o -> nodes.none { it.rect.contains(o.rect.centerX(), o.rect.centerY()) } }
-                addTranslated(ocr, items)
-                val capture = if (shot.bmp == null) ", 캡처 실패(코드 ${shot.error})" else ""
+                val srcs = merge(nodes, ocr, hasShot = shot.bmp != null)
+                val items = ArrayList<OverlayView.Item>()
+                addTranslated(srcs, items)
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
-                status("$app: 글자 ${nodes.size} · 그림 글자 ${ocr.size} 번역$capture",
+                status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}$capture",
                     toast = manual && items.isEmpty())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -303,9 +303,73 @@ class TranslateService : AccessibilityService() {
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
         }
         walk(root)
-        return out.filter { a ->
-            out.none { b -> b !== a && a.rect.contains(b.rect) && a.text != b.text && a.text.contains(b.text) }
+        // 같은 글자가 부모(설명)와 자식(글자)에 겹쳐 있으면 안쪽 하나만. (같은 글자 부모를 남겨 두 번 그렸음)
+        val uniq = out.distinctBy { it.text to it.rect }
+        return uniq.filter { a ->
+            uniq.none { b ->
+                b !== a && a.rect.contains(b.rect) && a.text.contains(b.text) &&
+                    (a.rect != b.rect || a.text.length > b.text.length)
+            }
         }
+    }
+
+    /**
+     * 접근성 글자(글자는 정확, 위치는 칸 전체일 수 있음)와 OCR 줄(위치는 정확, 글자는 틀릴 수 있음)을 합침.
+     * 같은 글자는 한 번만 번역하고, 실제 글자가 찍힌 OCR 줄 자리에 그림.
+     */
+    private fun merge(nodes: List<Src>, ocr: List<Src>, hasShot: Boolean): List<Src> {
+        val used = BooleanArray(ocr.size)
+        val out = ArrayList<Src>()
+        val maxNodeH = 48 * resources.displayMetrics.density
+        // 작은 칸부터: 글자 노드가 큰 칸 설명보다 먼저 자기 OCR 줄을 가져감
+        for (n in nodes.sortedBy { it.rect.width().toLong() * it.rect.height() }) {
+            val mine = ocr.indices.filter { i ->
+                !used[i] && n.rect.contains(ocr[i].rect.centerX(), ocr[i].rect.centerY()) &&
+                    hanShare(ocr[i].text, n.text) >= 0.6f
+            }
+            if (mine.isEmpty()) {
+                // OCR이 못 찾은 글자: 칸이 작아 위치를 믿을 만할 때만 칸 자리에 그림
+                if (!hasShot || n.rect.height() <= maxNodeH) out.add(n)
+                continue
+            }
+            mine.forEach { used[it] = true }
+            val groups = lineGroups(mine.map { ocr[it] })
+            if (groups.size == 1) {
+                out.add(Src(Rect(groups[0][0].rect).apply { groups[0].forEach { union(it.rect) } }, n.text))
+            } else {
+                out.addAll(groups.flatten()) // 칸 하나에 떨어진 글자 여러 곳: 줄마다 따로
+            }
+        }
+        // 남은 OCR 줄 = 그림 속 글자. 이미 그린 상자와 겹치면 같은 글자로 보고 뺌
+        ocr.forEachIndexed { i, o ->
+            if (!used[i] && out.none { overlapArea(it.rect, o.rect) >= 0.3f }) out.add(o)
+        }
+        return out
+    }
+
+    /** a의 한자 중 b에 들어 있는 비율. */
+    private fun hanShare(a: String, b: String): Float {
+        val han = a.filter { hasChinese(it.toString()) }
+        return if (han.isEmpty()) 0f else han.count { it in b } / han.length.toFloat()
+    }
+
+    /** o 넓이 중 r과 겹치는 비율. */
+    private fun overlapArea(r: Rect, o: Rect): Float {
+        val x = Rect()
+        if (!x.setIntersect(r, o) || o.isEmpty) return 0f
+        return x.width() * x.height() / (o.width() * o.height()).toFloat()
+    }
+
+    /** 위아래로 붙은 줄끼리 묶음(한 문단). */
+    private fun lineGroups(lines: List<Src>): List<List<Src>> {
+        val out = ArrayList<MutableList<Src>>()
+        for (l in lines.sortedBy { it.rect.top }) {
+            val p = out.lastOrNull()?.last()?.rect
+            if (p != null && l.rect.top - p.bottom <= p.height() * 0.6f && l.rect.left < p.right && l.rect.right > p.left) {
+                out.last().add(l)
+            } else out.add(mutableListOf(l))
+        }
+        return out
     }
 
     private class Shot(val bmp: Bitmap?, val error: Int)
