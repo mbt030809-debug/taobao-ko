@@ -71,6 +71,12 @@ class TranslateService : AccessibilityService() {
     private var inTarget = false
     private var shownTexts = emptySet<String>() // 지금 번역해 둔 화면의 글자들 (화면 바뀜 감지용)
     private var lastCheck = 0L
+    private var lastScroll = 0L
+    private var followByText = 0 // 진단용: 스크롤 때 무엇으로 상자를 옮겼는지
+    private var followByDelta = 0
+    private var followNone = 0
+    private var runInfo = "" // 마지막 번역 결과
+    private var trackInfo = "" // 스크롤 따라가기 횟수
     // 실제 화면 크기 (displayMetrics는 접이식 등에서 실제와 달라 버튼이 화면 밖에 걸렸음)
     private val screenH get() = wm.currentWindowMetrics.bounds.height()
     private val screenW get() = wm.currentWindowMetrics.bounds.width()
@@ -188,7 +194,7 @@ class TranslateService : AccessibilityService() {
                 if (inTarget) schedule() else clear()
             }
             // 배너·글자 흐름 같은 작은 자동 스크롤은 무시하고, 사용자가 큰 목록을 넘길 때만
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on && isBigScroll(e)) e.source?.let { followScroll(it) }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on && isBigScroll(e)) followScroll(e)
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS) checkPageChanged()
         }
     }
@@ -201,9 +207,11 @@ class TranslateService : AccessibilityService() {
 
     /**
      * 큰 목록 스크롤: 이미 그린 번역 상자를 목록이 움직인 만큼 옮김(목록 밖 상단·하단 탭은 그대로).
-     * 움직임 = 번역해 둔 접근성 글자들이 지금 어디 있는지의 가운데값. 멈추면 지우지 않고 새로 보인 부분까지 다시 번역.
+     * 움직임 = 번역해 둔 접근성 글자들이 지금 어디 있는지의 가운데값(없으면 스크롤 소식의 이동량).
+     * 소식 사이엔 OverlayView가 속도로 이어서 움직임. 멈추면 지우지 않고 새로 보인 부분까지 다시 번역.
      */
-    private fun followScroll(src: AccessibilityNodeInfo) {
+    private fun followScroll(e: AccessibilityEvent) {
+        val src = e.source ?: return
         job?.cancel()
         val box = Rect().also { src.getBoundsInScreen(it) }
         val items = overlay.shown
@@ -211,17 +219,29 @@ class TranslateService : AccessibilityService() {
         val keyCount = items.groupingBy { it.key }.eachCount()
         val moves = items.filter { it.key != null && keyCount[it.key] == 1 && box.contains(it.rect.centerX(), it.rect.centerY()) }
             .mapNotNull { it -> now[it.key]?.let { r -> (r.left - it.anchor!!.left) to (r.top - it.anchor.top) } }
-        if (moves.isEmpty()) { schedule(); return } // 따라갈 기준이 없으면 예전처럼 지우고 다시 번역
-        val dx = moves.map { it.first }.sorted()[moves.size / 2]
-        val dy = moves.map { it.second }.sorted()[moves.size / 2]
-        overlay.show(items.mapNotNull { it ->
+        val d = when {
+            moves.isNotEmpty() -> moves.map { it.first }.sorted()[moves.size / 2] to moves.map { it.second }.sorted()[moves.size / 2]
+            e.scrollDeltaX != -1 || e.scrollDeltaY != -1 -> -e.scrollDeltaX to -e.scrollDeltaY
+            else -> null
+        }
+        if (moves.isNotEmpty()) followByText++ else if (d != null) followByDelta++ else followNone++
+        trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
+        lastStatus = runInfo + trackInfo
+        val (dx, dy) = d ?: (0 to 0)
+        val gap = e.eventTime - lastScroll
+        lastScroll = e.eventTime
+        overlay.follow(items.mapNotNull { it ->
             if (!box.contains(it.rect.centerX(), it.rect.centerY())) return@mapNotNull it
+            if (d == null) return@mapNotNull null // 움직임을 모르면 틀린 자리에 두지 않고 뺌(목록 안만)
             val r = Rect(it.rect).apply { offset(dx, dy) }
-            if (!box.contains(r.centerX(), r.centerY())) null // 목록 밖으로 나감
+            if (!Rect.intersects(box, r)) null // 목록 밖으로 완전히 나감
             else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(dx, dy) } })
-        })
+        }, box,
+            vx = if (gap in 1..300) dx / gap.toFloat() else 0f,
+            vy = if (gap in 1..300) dy / gap.toFloat() else 0f,
+            eventTime = e.eventTime)
         handler.removeCallbacks(rerun)
-        handler.postDelayed(rerun, 700)
+        handler.postDelayed(rerun, 400)
     }
 
     /** 자동 모드: 같은 창 안에서 페이지가 바뀐 경우(탭 이동 등) 글자 구성이 크게 바뀌면 다시 번역. */
@@ -340,7 +360,8 @@ class TranslateService : AccessibilityService() {
     }
 
     private fun status(msg: String, toast: Boolean) {
-        lastStatus = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date()) + " " + msg
+        runInfo = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date()) + " " + msg
+        lastStatus = runInfo + trackInfo
         if (toast) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
