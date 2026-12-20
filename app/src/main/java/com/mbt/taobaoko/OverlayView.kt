@@ -14,7 +14,7 @@ import kotlin.math.min
 
 /** 번역문을 원래 중국어 위치에 덮어 그림. 터치는 아래 앱으로 그대로 통과. */
 class OverlayView(ctx: Context) : View(ctx) {
-    // bg: 원문 주변 배경색. key·anchor: 스크롤 따라가기용(접근성 글자와 그 칸 위치)
+    // bg: 원문 주변 배경색. key·anchor: 스크롤 따라가기용(접근성 글자와 화면 클리핑 없는 실제 칸 위치)
     data class Item(val rect: Rect, val text: String, val bg: Int = Color.WHITE, val key: String? = null, val anchor: Rect? = null)
 
     private var items = emptyList<Item>()
@@ -23,7 +23,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val loc = IntArray(2)
 
-    // 스크롤 중: 접근성 스크롤 소식은 앱이 0.1초마다만 보내서, 그 사이엔 마지막 속도로 이어서 움직여 그림
+    // 스크롤 중: 접근성 이벤트 사이를 마지막 속도로 부드럽게 이어 그림
     private var moveBox: Rect? = null
     private var vx = 0f // px/ms
     private var vy = 0f
@@ -35,6 +35,8 @@ class OverlayView(ctx: Context) : View(ctx) {
     fun show(list: List<Item>) {
         items = list
         moveBox = null
+        vx = 0f
+        vy = 0f
         invalidate()
     }
 
@@ -61,9 +63,10 @@ class OverlayView(ctx: Context) : View(ctx) {
         c.translate(-loc[0].toFloat(), -loc[1].toFloat())
         val pad = (2 * dp).toInt()
         val box = moveBox
-        // 소식 뒤 0.15초까지만 이어서 움직이고, 그 뒤엔 마지막 실제 자리로
-        val elapsed = SystemClock.uptimeMillis() - since
-        val t = if (elapsed in 0..149) elapsed else 0L
+        // 이벤트 뒤 최대 120ms까지만 감속 예측 이동(끝난 뒤 0으로 튀어 돌아가지 않음)
+        val elapsed = (SystemClock.uptimeMillis() - since).coerceAtLeast(0L)
+        val t = min(elapsed, 120L).toFloat()
+        val dt = t * (1f - 0.35f * (t / 120f))
         for (it in items) {
             bg.color = it.bg or 0xFF000000.toInt()
             val r = Rect(it.rect).apply { inset(-pad, -pad) } // 원문 글자 가장자리까지 가림
@@ -73,7 +76,7 @@ class OverlayView(ctx: Context) : View(ctx) {
             c.save()
             if (moving) {
                 c.clipRect(box!!) // 목록 밖(상단·하단 탭)으로 넘어가 그리지 않게
-                c.translate(vx * t, vy * t)
+                c.translate(vx * dt, vy * dt)
             }
             c.drawRect(r.left.toFloat(), r.top.toFloat(), (r.left + w).toFloat(), (r.top + h).toFloat(), bg)
             c.translate(r.left.toFloat(), r.top + (h - l.height) / 2f)
@@ -81,7 +84,7 @@ class OverlayView(ctx: Context) : View(ctx) {
             c.restore()
         }
         c.restore()
-        if (box != null && elapsed < 150 && (vx != 0f || vy != 0f)) postInvalidateOnAnimation()
+        if (box != null && elapsed < 120 && (vx != 0f || vy != 0f)) postInvalidateOnAnimation()
     }
 
     /** 상자 크기에 맞춘 글자 배치. 한 줄이 상자 높이에 꽉 차는 크기부터, 상자에 들어갈 때까지 줄임. */

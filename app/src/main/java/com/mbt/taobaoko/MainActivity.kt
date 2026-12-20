@@ -26,19 +26,19 @@ class MainActivity : Activity() {
         val guide = TextView(this).apply {
             text = """
                 사용 순서
-                1. [번역 모델 받기] — 중국 가기 전에 한국에서 받아 두세요 (중국에선 구글 서버가 막혀 못 받을 수 있음). 안 받았으면 처음 번역할 때 자동으로 받아요
+                1. [번역 모델 받기] — 중국어→한국어와 한국어→영어 모델을 미리 받아 두세요.
                 2. [접근성 설정 열기] → 설치된 앱 → 타오바오 번역 켜기
                    · '제한된 설정' 안내가 뜨면: 설정 > 애플리케이션 > 타오바오 번역 > 오른쪽 위 ⋮ > 제한된 설정 허용 후 다시 켜기
-                3. 타오바오·징동을 열면 오른쪽 아래에 '한' 버튼이 뜸
-                   · 파랑 = 번역 켜짐: 스크롤·페이지 이동 뒤 자동으로 다시 번역
-                   · 누르면 켜기/끄기, 번역 중엔 '…', 모델 받는 중엔 '↓'
-                   · 끌어서 옮기면 그 자리 기억
+                3. 타오바오·징동을 열면 오른쪽 아래에 '한'·'영' 버튼이 뜸
+                   · '한' 짧게 누르기: 번역 켜기/끄기 (파랑 = 켜짐, 번역 중 '…', 모델 받는 중 '↓')
+                   · '한' 꾹 누르기: 진동 후 끌어서 위치 이동 ('영' 버튼도 함께 이동, 자리 기억)
+                   · '영' 누르기: 입력창에 적은 한글을 영어로 바꿔 넣기 (직접 입력이 안 되는 창은 클립보드에 복사)
                    · 번역 위를 눌러도 아래 앱 버튼이 눌림
                 4. 안 되면 이 화면 맨 위 '마지막 실행' 문구를 알려 주세요
             """.trimIndent()
         }
         val download = Button(this).apply {
-            text = "번역 모델 받기 (중국어→한국어)"
+            text = "번역 모델 받기 (중→한 · 한→영)"
             setOnClickListener { downloadModel() }
         }
         val a11y = Button(this).apply {
@@ -77,25 +77,33 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         scope.launch {
-            val model = try {
-                if (Zh2Ko.isReady()) "받음" else "없음 — 아래 버튼으로 받기"
+            val zhModel = try {
+                if (Zh2Ko.isReady()) "받음" else "없음"
+            } catch (e: Exception) {
+                "확인 실패 (${e.message})"
+            }
+            val enModel = try {
+                if (Ko2En.isReady()) "받음" else "없음"
             } catch (e: Exception) {
                 "확인 실패 (${e.message})"
             }
             status.text = """
                 접근성 서비스: ${if (TranslateService.running) "켜짐" else "꺼짐"}
-                번역 모델: $model
+                번역 모델: 중→한($zhModel) · 한→영($enModel)
                 마지막 실행: ${TranslateService.lastStatus}
             """.trimIndent()
         }
     }
 
     private fun downloadModel() {
-        status.text = "모델 받는 중… (수십 MB)"
+        status.text = "모델 받는 중… (중→한, 한→영)"
         scope.launch {
             try {
                 Zh2Ko.download()
-                status.text = "모델 준비됨: " + Zh2Ko.translate("淘宝欢迎你")
+                Ko2En.download()
+                val sampleKo = Zh2Ko.translate("淘宝欢迎你")
+                val sampleEn = Ko2En.translate("안녕하세요")
+                status.text = "모델 준비됨: $sampleKo / $sampleEn"
             } catch (e: Exception) {
                 status.text = "모델 받기 실패: ${e.message}"
             }

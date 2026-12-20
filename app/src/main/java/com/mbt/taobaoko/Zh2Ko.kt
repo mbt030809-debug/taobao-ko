@@ -46,5 +46,43 @@ object Zh2Ko {
     }
 }
 
+/** 한국어 → 영어 오프라인 번역(ML Kit). 입력창 한글을 영어로 바꿀 때 사용. */
+object Ko2En {
+    private val translator = Translation.getClient(
+        TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.KOREAN)
+            .setTargetLanguage(TranslateLanguage.ENGLISH)
+            .build()
+    )
+    private var ready = false
+
+    private val cache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 500
+    }
+
+    suspend fun isReady(): Boolean {
+        if (ready) return true
+        val have = RemoteModelManager.getInstance()
+            .getDownloadedModels(TranslateRemoteModel::class.java).await()
+            .map { it.language }
+        ready = TranslateLanguage.KOREAN in have && TranslateLanguage.ENGLISH in have
+        return ready
+    }
+
+    suspend fun download() {
+        translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        ready = true
+    }
+
+    suspend fun translate(text: String): String {
+        cache[text]?.let { return it }
+        val out = translator.translate(text).await()
+        cache[text] = out
+        return out
+    }
+}
+
 private val HAN = Regex("[\\u3400-\\u9fff]")
+private val HANGUL = Regex("[\\uAC00-\\uD7A3\\u3131-\\u318E]")
 fun hasChinese(s: CharSequence?) = s != null && HAN.containsMatchIn(s)
+fun hasKorean(s: CharSequence?) = s != null && HANGUL.containsMatchIn(s)
