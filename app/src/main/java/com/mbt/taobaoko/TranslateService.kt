@@ -6,7 +6,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -508,20 +507,20 @@ class TranslateService : AccessibilityService() {
                 // 먼저: 전에 번역한 작은 글자 칸은 OCR을 기다리지 않고 바로 띄움
                 if (overlay.shown.isEmpty()) {
                     val maxH = 48 * resources.displayMetrics.density
-                    showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH }, bmp)
+                    showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH })
                 }
                 val tNodes = SystemClock.uptimeMillis()
-                val (ocr, srcs, bgs) = try {
+                val (ocr, srcs) = try {
                     val ocr = bmp?.let { ocrLines(it) }.orEmpty()
                         .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                     val srcs = merge(nodes, ocr, hasShot = bmp != null)
-                    Triple(ocr, srcs, srcs.map { s -> bmp?.let { bgColor(it, s.rect) } ?: Color.WHITE })
+                    ocr to srcs
                 } finally {
                     bmp?.recycle()
                 }
                 val tOcr = SystemClock.uptimeMillis()
                 val newTexts = srcs.count { Zh2Ko.peek(it.text) == null }
-                val items = addTranslated(srcs, bgs)
+                val items = addTranslated(srcs)
                 log("단계 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes} · 번역 ${SystemClock.uptimeMillis() - tOcr}ms (새 글 $newTexts/${srcs.size})")
                 log("번역 끝 ${SystemClock.uptimeMillis() - started}ms")
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
@@ -539,10 +538,10 @@ class TranslateService : AccessibilityService() {
     }
 
     /** 사전·캐시에 있는 번역만 곧바로 띄움(인터넷 안 기다림). */
-    private fun showKnown(src: List<Src>, bmp: Bitmap?) {
+    private fun showKnown(src: List<Src>) {
         val items = src.mapNotNull { s ->
             val t = Zh2Ko.peek(s.text) ?: return@mapNotNull null
-            OverlayView.Item(s.rect, t, bmp?.let { bgColor(it, s.rect) } ?: Color.WHITE)
+            OverlayView.Item(s.rect, t)
         }
         if (items.isEmpty() || !targetInFront()) return
         log("먼저 ${items.size} 표시")
@@ -550,14 +549,14 @@ class TranslateService : AccessibilityService() {
     }
 
     /** 번역해서 보여 줌. 아는 글은 먼저, 나머지는 온라인 배치 번역(실패 시 오프라인 모델). */
-    private suspend fun addTranslated(src: List<Src>, bgs: List<Int>): List<OverlayView.Item> {
+    private suspend fun addTranslated(src: List<Src>): List<OverlayView.Item> {
         if (src.isEmpty()) {
             overlay.show(emptyList())
             return emptyList()
         }
         fun items(texts: List<String?>) = src.indices.mapNotNull { i ->
             val t = texts[i]
-            if (t == null || t.trim() == src[i].text.trim()) null else OverlayView.Item(src[i].rect, t, bgs[i])
+            if (t == null || t.trim() == src[i].text.trim()) null else OverlayView.Item(src[i].rect, t)
         }
         val known = items(src.map { Zh2Ko.peek(it.text) })
         if (known.size > overlay.shown.size && targetInFront()) overlay.show(known)
@@ -568,26 +567,6 @@ class TranslateService : AccessibilityService() {
         log("상자 ${out.size} 표시")
         overlay.show(out)
         return out
-    }
-
-    /** 상자 테두리 바로 바깥에서 가장 많은 색 = 원문 주변 배경색. */
-    private fun bgColor(bmp: Bitmap, r: Rect): Int {
-        val m = (3 * resources.displayMetrics.density).toInt()
-        val o = Rect(r.left - m, r.top - m, r.right + m, r.bottom + m)
-        if (!o.intersect(0, 0, bmp.width - 1, bmp.height - 1)) return Color.WHITE
-        val counts = HashMap<Int, IntArray>() // 비슷한 색 묶음 → [개수, R합, G합, B합]
-        for (i in 0..12) {
-            val x = o.left + o.width() * i / 12
-            val y = o.top + o.height() * i / 12
-            for ((px, py) in listOf(x to o.top, x to o.bottom, o.left to y, o.right to y)) {
-                val c = bmp.getPixel(px, py)
-                val k = (Color.red(c) shr 4 shl 8) or (Color.green(c) shr 4 shl 4) or (Color.blue(c) shr 4)
-                val a = counts.getOrPut(k) { IntArray(4) }
-                a[0]++; a[1] += Color.red(c); a[2] += Color.green(c); a[3] += Color.blue(c)
-            }
-        }
-        val b = counts.values.maxBy { it[0] }
-        return Color.rgb(b[1] / b[0], b[2] / b[0], b[3] / b[0])
     }
 
     private fun status(msg: String, toast: Boolean) {

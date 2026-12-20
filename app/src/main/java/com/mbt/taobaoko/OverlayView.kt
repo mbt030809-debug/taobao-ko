@@ -2,7 +2,6 @@ package com.mbt.taobaoko
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.text.StaticLayout
@@ -15,14 +14,13 @@ import kotlin.math.min
 
 /** 번역문을 원문 바로 아래에 작은 주석으로 그림(원문은 안 가림). 터치는 아래 앱으로 그대로 통과. */
 class OverlayView(ctx: Context) : View(ctx) {
-    // bg: 원문 주변 배경색
-    data class Item(val rect: Rect, val text: String, val bg: Int = Color.WHITE)
+    data class Item(val rect: Rect, val text: String)
 
     private var items = emptyList<Item>()
     private var room = IntArray(0) // 상자마다 바로 아래 원문까지 비어 있는 높이
     private var excludeRects = emptyList<Rect>() // 키보드·영상 창 영역: 이 위에는 번역을 그리지 않음
     private val dp = resources.displayMetrics.density
-    private val bg = Paint()
+    private val bg = Paint().apply { color = 0x80FFFFFF.toInt() } // 흰색, 50% 투명
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val loc = IntArray(2)
 
@@ -78,9 +76,7 @@ class OverlayView(ctx: Context) : View(ctx) {
         excludeRects.forEach { c.clipOutRect(it) } // 키보드·영상 창 제외
         items.forEachIndexed { i, it ->
             val l = fit(it.text, it.rect, room[i])
-            val light = Color.luminance(it.bg) > 0.5f
-            l.paint.color = if (light) 0xFF1558B0.toInt() else 0xFFAFD2FF.toInt() // 원문과 구별되는 파란 글씨
-            bg.color = (it.bg and 0x00FFFFFF) or (0xE6 shl 24)
+            l.paint.color = 0xFF1558B0.toInt() // 원문과 구별되는 파란 글씨
             val w = min(ceil((0 until l.lineCount).maxOf { n -> l.getLineWidth(n) }).toInt(), l.width)
             c.save()
             c.translate(it.rect.left.toFloat(), it.rect.bottom.toFloat())
