@@ -18,7 +18,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     data class Item(val rect: Rect, val text: String, val bg: Int = Color.WHITE, val key: String? = null, val anchor: Rect? = null)
 
     private var items = emptyList<Item>()
-    private var excludeRect: Rect? = null // 키보드(IME) 영역: 이 위에는 번역창을 그리지 않음
+    private var excludeRects = emptyList<Rect>() // 키보드·영상 창 영역: 이 위에는 번역창을 그리지 않음
     private val dp = resources.displayMetrics.density
     private val bg = Paint() // 불투명: 원문이 비치지 않게
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
@@ -34,9 +34,9 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     val shown get() = items
 
-    fun setExcludeRect(rect: Rect?) {
-        if (excludeRect != rect) {
-            excludeRect = rect?.let { Rect(it) }
+    fun setExcludeRects(rects: List<Rect>) {
+        if (excludeRects != rects) {
+            excludeRects = rects.map { Rect(it) }
             invalidate()
         }
     }
@@ -70,7 +70,7 @@ class OverlayView(ctx: Context) : View(ctx) {
         getLocationOnScreen(loc) // 화면 좌표 → 이 뷰 좌표
         c.save()
         c.translate(-loc[0].toFloat(), -loc[1].toFloat())
-        excludeRect?.let { c.clipOutRect(it) } // 키보드 영역 제외
+        excludeRects.forEach { c.clipOutRect(it) } // 키보드·영상 창 제외
         val pad = (2 * dp).toInt()
         val box = moveBox
         val elapsed = (SystemClock.uptimeMillis() - since).coerceAtLeast(0L)

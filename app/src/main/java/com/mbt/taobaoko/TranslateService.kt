@@ -62,6 +62,7 @@ class TranslateService : AccessibilityService() {
         private val trace = ArrayList<Pair<String, Int>>()
         private var traceTimes = ArrayList<Long>()
         fun log(line: String) {
+            android.util.Log.d("tbko", line)
             if (trace.lastOrNull()?.first == line) trace[trace.lastIndex] = line to trace.last().second + 1
             else {
                 trace.add(line to 1)
@@ -265,7 +266,7 @@ class TranslateService : AccessibilityService() {
         ?.let { w -> Rect().also { w.getBoundsInScreen(it) }.takeIf { !it.isEmpty } }
 
     private fun updateImeMask() {
-        overlay.setExcludeRect(imeRect())
+        overlay.setExcludeRects(excludedRects())
     }
 
     private fun paintButton() {
@@ -396,7 +397,7 @@ class TranslateService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on) {
                 val big = isBigScroll(e)
                 val h = e.source?.let { s -> Rect().also { s.getBoundsInScreen(it) }.height() }
-                log("스크롤 ${e.className?.toString()?.substringAfterLast('.')} h=$h d=${e.scrollDeltaX},${e.scrollDeltaY} y=${e.scrollY} ${if (big) "큼" else "무시"}")
+                if (big) log("스크롤 ${e.className?.toString()?.substringAfterLast('.')} h=$h d=${e.scrollDeltaX},${e.scrollDeltaY} y=${e.scrollY} ${if (big) "큼" else "무시"}")
                 if (big) followScroll(e)
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
@@ -623,9 +624,20 @@ class TranslateService : AccessibilityService() {
             .sortedByDescending { it.layer }
             .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in TARGETS } }
 
-    /** 맨 위 앱 창이 타오바오·징동인지. */
-    private fun targetInFront() = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+    private fun bounds(w: AccessibilityWindowInfo) = Rect().also { w.getBoundsInScreen(it) }
+
+    /** 영상 창(PIP)·작은 팝업 창: 앞 앱으로 치지 않고, 그 자리는 번역에서 뺌. */
+    private fun isFloating(w: AccessibilityWindowInfo) = w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+        (w.isInPictureInPictureMode || bounds(w).let { it.width().toLong() * it.height() * 3 < screenW.toLong() * screenH })
+
+    /** 화면을 차지한 맨 위 앱 창이 타오바오·징동인지. */
+    private fun targetInFront() = windows
+        .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !isFloating(it) }
         .maxByOrNull { it.layer }?.root?.packageName?.toString() in TARGETS
+
+    /** 번역하지 않을 영역: 키보드와 떠 있는 창. */
+    private fun excludedRects(): List<Rect> = listOfNotNull(imeRect()) +
+        windows.filter { isFloating(it) && it.root?.packageName?.toString() !in TARGETS }.map { bounds(it) }
 
     /** keep: 지금 상자를 둔 채 새 번역으로 바꿔 끼움(스크롤 뒤). */
     private fun translateScreen(manual: Boolean, keep: Boolean = false) {
@@ -659,13 +671,13 @@ class TranslateService : AccessibilityService() {
                 }
                 overlay.visibility = View.INVISIBLE // 번역 상자가 캡처에 안 찍히게
                 val shot = try { delay(80); screenshot() } finally { overlay.visibility = View.VISIBLE }
-                val ime = imeRect()
+                val excluded = excludedRects()
                 val statusBar = wm.currentWindowMetrics.windowInsets
                     .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
-                overlay.setExcludeRect(ime)
+                overlay.setExcludeRects(excluded)
                 val root = targetRoot()
                 val nodes = root?.let { collectNodes(it) }.orEmpty()
-                    .filter { it.rect.centerY() >= statusBar && (ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY())) }
+                    .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                 shownTexts = nodes.map { it.text }.toSet()
                 root?.let { updateTrackAnchors(collectTrackNodes(it)) }
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
@@ -673,7 +685,7 @@ class TranslateService : AccessibilityService() {
                 val bmp = shot.bmp
                 val (ocr, srcs, bgs) = try {
                     val ocr = bmp?.let { ocrLines(it) }.orEmpty()
-                        .filter { it.rect.centerY() >= statusBar && (ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY())) }
+                        .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                     val srcs = merge(nodes, ocr, hasShot = bmp != null)
                     Triple(ocr, srcs, srcs.map { s -> bmp?.let { bgColor(it, s.rect) } ?: Color.WHITE })
                 } finally {
