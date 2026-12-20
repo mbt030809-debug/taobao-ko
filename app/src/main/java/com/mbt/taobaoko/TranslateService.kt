@@ -563,7 +563,7 @@ class TranslateService : AccessibilityService() {
         if (known.size > overlay.shown.size && targetInFront()) overlay.show(known, rects)
         val translated = Zh2Ko.translateBatch(src.map { it.text }) { part ->
             val ready = items(part)
-            if (ready.size > overlay.shown.size && targetInFront()) {
+            if (ready.size >= overlay.shown.size && ready != overlay.shown && targetInFront()) {
                 log("중간 ${ready.size} 표시")
                 overlay.show(ready, rects)
             }

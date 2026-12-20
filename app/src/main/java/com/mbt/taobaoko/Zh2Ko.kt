@@ -188,31 +188,43 @@ object Zh2Ko {
         }
 
         val pieces = plans.values.flatMap { p -> p.filterIndexed { k, _ -> k % 2 == 1 } }.distinct()
-        val done = HashMap<String, String>()
+        val done = HashMap<String, String>() // 확정 번역
+        val draft = HashMap<String, String>() // Google 초벌(Gemini 가 오면 덮음)
+        fun have(p: String) = done[p] ?: draft[p]
         for (p in pieces) fixed(p)?.let { done[p] = it }
         val pending = pieces.filter { it !in done }
         val online = HashSet<String>()
         fun join(i: Int): String {
-            val out = plans.getValue(i).mapIndexed { k, p -> if (k % 2 == 1) done[p] ?: p else p }.joinToString("")
+            val out = plans.getValue(i).mapIndexed { k, p -> if (k % 2 == 1) have(p) ?: p else p }.joinToString("")
             return if (texts[i].any { it in "元¥￥" }) yen.replace(out) { it.groupValues[1] + "위안" } else out
         }
         fun emit() = onPart(texts.indices.map { i ->
             results[i] ?: plans[i]?.let { p ->
-                if (p.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done }) join(i) else null
+                if (p.filterIndexed { k, _ -> k % 2 == 1 }.all { have(it) != null }) join(i) else null
             }
         })
         var byGemini = 0
         var geminiTried = false
-        if (useOnline && geminiKey.isNotEmpty()) {
-            synchronized(geminiCache) {
-                for (p in pending) geminiCache[p]?.let { done[p] = it; online.add(p) }
+        if (useOnline && geminiKey.isNotEmpty()) synchronized(geminiCache) {
+            for (p in pending) geminiCache[p]?.let { done[p] = it; online.add(p) }
+        }
+        val ask = pending.filter { it !in done }
+        val useGemini = useOnline && geminiKey.isNotEmpty() && ask.isNotEmpty() &&
+            System.currentTimeMillis() >= geminiPausedUntil
+        emit() // 저장해 둔 조각으로 완성되는 글
+        if (useOnline) coroutineScope {
+            // 1단계: Google 초벌. 먼저 도착한 묶음부터 띄움
+            ask.chunked(15).forEach { c ->
+                launch {
+                    onlineTranslateBatch(c, "zh-CN", "ko")?.let { out ->
+                        out.forEachIndexed { k, v -> draft[c[k]] = v.trim() }
+                        emit()
+                    }
+                }
             }
-            val ask = pending.filter { it !in done }
-            if (ask.isNotEmpty() && System.currentTimeMillis() >= geminiPausedUntil) {
-                geminiTried = true
-                emit() // 저장해 둔 조각으로 완성되는 글
-                for (chunk in ask.chunked(20)) {
-                    // 실패하면 남은 묶음은 Google 번역으로 넘김
+            // 2단계: 동시에 Gemini 를 불러 초벌을 덮음. 실패하면 초벌을 그대로 씀
+            if (useGemini) launch {
+                for (chunk in ask.chunked(60)) {
                     val out = geminiTranslate(chunk, geminiKey) ?: break
                     out.forEachIndexed { k, v ->
                         done[chunk[k]] = v.trim()
@@ -223,21 +235,11 @@ object Zh2Ko {
                 }
             }
         }
-        // Gemini 를 불렀는데 실패해 대신 받은 결과는 저장하지 않음(다음에 다시 Gemini 로)
+        // Gemini 를 불렀는데 실패해 남은 초벌은 저장하지 않음(다음에 다시 Gemini 로)
         val backup = HashSet<String>()
-        if (useOnline) coroutineScope {
-            val chunks = pending.filter { it !in done }.chunked(15)
-            chunks.forEach { c ->
-                launch { // 먼저 도착한 묶음부터 반영
-                    onlineTranslateBatch(c, "zh-CN", "ko")?.let { out ->
-                        out.forEachIndexed { k, v ->
-                            done[c[k]] = v.trim()
-                            if (geminiTried) backup.add(c[k]) else online.add(c[k])
-                        }
-                        emit()
-                    }
-                }
-            }
+        for ((p, v) in draft) if (p !in done) {
+            done[p] = v
+            if (useGemini) backup.add(p) else online.add(p)
         }
         var offline = 0
         val rest = pending.filter { it !in done }
