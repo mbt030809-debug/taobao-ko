@@ -18,6 +18,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     data class Item(val rect: Rect, val text: String, val bg: Int = Color.WHITE, val key: String? = null, val anchor: Rect? = null)
 
     private var items = emptyList<Item>()
+    private var excludeRect: Rect? = null // 키보드(IME) 영역: 이 위에는 번역창을 그리지 않음
     private val dp = resources.displayMetrics.density
     private val bg = Paint() // 불투명: 원문이 비치지 않게
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
@@ -31,6 +32,13 @@ class OverlayView(ctx: Context) : View(ctx) {
     private val fits = HashMap<Triple<String, Int, Int>, Triple<StaticLayout, Int, Int>>() // 글자 맞춤 결과(매 프레임 다시 안 재게)
 
     val shown get() = items
+
+    fun setExcludeRect(rect: Rect?) {
+        if (excludeRect != rect) {
+            excludeRect = rect?.let { Rect(it) }
+            invalidate()
+        }
+    }
 
     fun show(list: List<Item>) {
         items = list
@@ -61,12 +69,13 @@ class OverlayView(ctx: Context) : View(ctx) {
         getLocationOnScreen(loc) // 화면 좌표 → 이 뷰 좌표
         c.save()
         c.translate(-loc[0].toFloat(), -loc[1].toFloat())
+        excludeRect?.let { c.clipOutRect(it) } // 키보드 영역 제외
         val pad = (2 * dp).toInt()
         val box = moveBox
-        // 이벤트 뒤 최대 120ms까지만 감속 예측 이동(끝난 뒤 0으로 튀어 돌아가지 않음)
+        // 이벤트 뒤 최대 100ms까지만 감속 예측 이동(끝난 뒤 0으로 튀어 돌아가지 않음)
         val elapsed = (SystemClock.uptimeMillis() - since).coerceAtLeast(0L)
-        val t = min(elapsed, 120L).toFloat()
-        val dt = t * (1f - 0.35f * (t / 120f))
+        val t = min(elapsed, 100L).toFloat()
+        val dt = t * (1f - 0.35f * (t / 100f))
         for (it in items) {
             bg.color = it.bg or 0xFF000000.toInt()
             val r = Rect(it.rect).apply { inset(-pad, -pad) } // 원문 글자 가장자리까지 가림
@@ -84,7 +93,7 @@ class OverlayView(ctx: Context) : View(ctx) {
             c.restore()
         }
         c.restore()
-        if (box != null && elapsed < 120 && (vx != 0f || vy != 0f)) postInvalidateOnAnimation()
+        if (box != null && elapsed < 100 && (vx != 0f || vy != 0f)) postInvalidateOnAnimation()
     }
 
     /** 상자 크기에 맞춘 글자 배치. 한 줄이 상자 높이에 꽉 차는 크기부터, 상자에 들어갈 때까지 줄임. */

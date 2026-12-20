@@ -26,7 +26,7 @@ class MainActivity : Activity() {
         val guide = TextView(this).apply {
             text = """
                 사용 순서
-                1. [번역 모델 받기] — 중국어→한국어와 한국어→영어 모델을 미리 받아 두세요.
+                1. [번역 모델 받기] — 오프라인용 중→한·한→영 모델을 받아 두세요(인터넷 안 될 때 자동 사용).
                 2. [접근성 설정 열기] → 설치된 앱 → 타오바오 번역 켜기
                    · '제한된 설정' 안내가 뜨면: 설정 > 애플리케이션 > 타오바오 번역 > 오른쪽 위 ⋮ > 제한된 설정 허용 후 다시 켜기
                 3. 타오바오·징동을 열면 오른쪽 아래에 '한'·'영' 버튼이 뜸
@@ -38,7 +38,7 @@ class MainActivity : Activity() {
             """.trimIndent()
         }
         val download = Button(this).apply {
-            text = "번역 모델 받기 (중→한 · 한→영)"
+            text = "오프라인 번역 모델 받기 (중→한 · 한→영)"
             setOnClickListener { downloadModel() }
         }
         val a11y = Button(this).apply {
@@ -51,6 +51,15 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean(TranslateService.KEY_AUTO, true)
             setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean(TranslateService.KEY_AUTO, v).apply() }
         }
+        val online = Switch(this).apply {
+            text = "고품질 온라인 번역 (안 되면 오프라인 모델 자동 사용)"
+            isChecked = prefs.getBoolean(TranslateService.KEY_ONLINE, true)
+            Zh2Ko.useOnline = isChecked
+            setOnCheckedChangeListener { _, v ->
+                Zh2Ko.useOnline = v
+                prefs.edit().putBoolean(TranslateService.KEY_ONLINE, v).apply()
+            }
+        }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
@@ -58,6 +67,7 @@ class MainActivity : Activity() {
             addView(download)
             addView(a11y)
             addView(auto)
+            addView(online)
             addView(guide)
         }
         // 안드로이드 15는 화면이 상태바·제목줄 밑까지 그려져 위쪽 버튼이 가려짐 → 그만큼 띄움
