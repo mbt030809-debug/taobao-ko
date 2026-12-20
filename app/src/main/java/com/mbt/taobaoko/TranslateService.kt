@@ -65,6 +65,7 @@ class TranslateService : AccessibilityService() {
         private const val SETTLE_MS = 250L // 마지막 움직임 뒤 이만큼 조용하면 다시 번역 (스크롤 이벤트 간격 0.1초보다 길게)
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
         const val KEY_ONLINE = "online" // 고품질 온라인 번역 우선 사용
+        const val KEY_GEMINI = "geminiKey"
     }
 
     // desc: 화면에 안 보이는 설명 글(아이콘 버튼 등). 그 자리에 실제 글자가 찍혀 있을 때만 그림
@@ -95,6 +96,7 @@ class TranslateService : AccessibilityService() {
     override fun onServiceConnected() {
         running = true
         Zh2Ko.useOnline = prefs.getBoolean(KEY_ONLINE, true)
+        Zh2Ko.setKey(prefs.getString(KEY_GEMINI, "").orEmpty())
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         overlay = OverlayView(this)
         wm.addView(overlay, WindowManager.LayoutParams(

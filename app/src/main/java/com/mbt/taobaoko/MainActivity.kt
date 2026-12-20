@@ -4,8 +4,10 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -18,6 +20,7 @@ import kotlinx.coroutines.launch
 class MainActivity : Activity() {
     private val scope = CoroutineScope(Dispatchers.Main)
     private lateinit var status: TextView
+    private lateinit var keyResult: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,6 +63,17 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(TranslateService.KEY_ONLINE, v).apply()
             }
         }
+        val keyBox = EditText(this).apply {
+            hint = "Gemini API 키 (없으면 Google 번역)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine()
+            setText(prefs.getString(TranslateService.KEY_GEMINI, ""))
+        }
+        val keySave = Button(this).apply {
+            text = "Gemini 키 저장하고 시험"
+            setOnClickListener { saveKey(keyBox.text.toString().trim()) }
+        }
+        keyResult = TextView(this)
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
@@ -68,6 +82,9 @@ class MainActivity : Activity() {
             addView(a11y)
             addView(auto)
             addView(online)
+            addView(keyBox)
+            addView(keySave)
+            addView(keyResult)
             addView(guide)
         }
         // 안드로이드 15는 화면이 상태바·제목줄 밑까지 그려져 위쪽 버튼이 가려짐 → 그만큼 띄움
@@ -102,6 +119,30 @@ class MainActivity : Activity() {
                 번역 모델: 중→한($zhModel) · 한→영($enModel)
                 마지막 실행: ${TranslateService.lastStatus}
             """.trimIndent()
+        }
+    }
+
+    private fun saveKey(key: String) {
+        getSharedPreferences(TranslateService.PREFS, MODE_PRIVATE).edit().putString(TranslateService.KEY_GEMINI, key).apply()
+        Zh2Ko.setKey(key)
+        if (key.isEmpty()) {
+            keyResult.text = "키를 지웠습니다. Google 번역을 씁니다."
+            return
+        }
+        keyResult.text = "시험 중…"
+        scope.launch {
+            val started = System.currentTimeMillis()
+            val useOnline = Zh2Ko.useOnline
+            Zh2Ko.useOnline = true
+            val ko = try {
+                Zh2Ko.translate("2026新款无线蓝牙耳机 超长续航")
+            } catch (e: Exception) {
+                e.message.orEmpty()
+            } finally {
+                Zh2Ko.useOnline = useOnline
+            }
+            keyResult.text = if (Zh2Ko.geminiError.isEmpty()) "성공 (${System.currentTimeMillis() - started}ms): $ko"
+            else "Gemini 실패: ${Zh2Ko.geminiError}"
         }
     }
 
