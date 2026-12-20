@@ -202,6 +202,12 @@ object Zh2Ko {
         return results.mapIndexed { i, v -> v ?: texts[i] }
     }
 
+    /** 인터넷 없이 바로 알 수 있는 번역(사전·규칙·캐시). 없으면 null. */
+    fun peek(text: String): String? {
+        val t = text.trim()
+        return fixed(t) ?: synchronized(cache) { cache[t] }
+    }
+
     private fun fixed(text: String): String? {
         glossary[text]?.let { return it }
         for ((re, f) in patterns) re.matchEntire(text)?.let { return f(it.groupValues) }
