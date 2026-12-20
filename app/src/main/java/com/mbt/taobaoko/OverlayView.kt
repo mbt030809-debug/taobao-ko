@@ -24,10 +24,11 @@ class OverlayView(ctx: Context) : View(ctx) {
     private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val loc = IntArray(2)
 
-    // 스크롤 중: 접근성 이벤트 사이를 마지막 속도로 부드럽게 이어 그림
+    // 스크롤 중: 이전 자리에서 새 자리까지 0.1초 동안 이어 그림(앞서 예측하지 않아 지나치지 않음)
     private var moveBox: Rect? = null
-    private var vx = 0f // px/ms
-    private var vy = 0f
+    private var moved = emptySet<Item>()
+    private var dx = 0
+    private var dy = 0
     private var since = 0L
     private val fits = HashMap<Triple<String, Int, Int>, Triple<StaticLayout, Int, Int>>() // 글자 맞춤 결과(매 프레임 다시 안 재게)
 
@@ -43,18 +44,18 @@ class OverlayView(ctx: Context) : View(ctx) {
     fun show(list: List<Item>) {
         items = list
         moveBox = null
-        vx = 0f
-        vy = 0f
+        moved = emptySet()
         invalidate()
     }
 
-    /** 스크롤 소식 받음: list = 지금 실제 자리, 다음 소식까지 box 안 상자는 (vx, vy)로 이어서 움직임. */
-    fun follow(list: List<Item>, box: Rect, vx: Float, vy: Float, eventTime: Long) {
+    /** 스크롤 소식 받음: list = 지금 실제 자리, moved = 그중 (dx, dy)만큼 움직인 상자. */
+    fun follow(list: List<Item>, moved: Set<Item>, box: Rect, dx: Int, dy: Int) {
         items = list
+        this.moved = moved
         moveBox = box
-        this.vx = vx
-        this.vy = vy
-        since = eventTime
+        this.dx = dx
+        this.dy = dy
+        since = SystemClock.uptimeMillis()
         postInvalidateOnAnimation()
     }
 
@@ -72,20 +73,18 @@ class OverlayView(ctx: Context) : View(ctx) {
         excludeRect?.let { c.clipOutRect(it) } // 키보드 영역 제외
         val pad = (2 * dp).toInt()
         val box = moveBox
-        // 이벤트 뒤 최대 100ms까지만 감속 예측 이동(끝난 뒤 0으로 튀어 돌아가지 않음)
         val elapsed = (SystemClock.uptimeMillis() - since).coerceAtLeast(0L)
-        val t = min(elapsed, 100L).toFloat()
-        val dt = t * (1f - 0.35f * (t / 100f))
+        val left = 1f - min(elapsed, 100L) / 100f // 새 자리까지 남은 비율
         for (it in items) {
             bg.color = it.bg or 0xFF000000.toInt()
             val r = Rect(it.rect).apply { inset(-pad, -pad) } // 원문 글자 가장자리까지 가림
             val (l, w, h) = fit(it.text, r)
             l.paint.color = if (Color.luminance(it.bg) > 0.5f) 0xFF111111.toInt() else Color.WHITE // 배경에 맞춰 읽히는 글자색
-            val moving = box != null && box.contains(it.rect.centerX(), it.rect.centerY())
+            val moving = box != null && it in moved
             c.save()
             if (moving) {
                 c.clipRect(box!!) // 목록 밖(상단·하단 탭)으로 넘어가 그리지 않게
-                c.translate(vx * dt, vy * dt)
+                c.translate(-dx * left, -dy * left)
             }
             c.drawRect(r.left.toFloat(), r.top.toFloat(), (r.left + w).toFloat(), (r.top + h).toFloat(), bg)
             c.translate(r.left.toFloat(), r.top + (h - l.height) / 2f)
@@ -93,7 +92,7 @@ class OverlayView(ctx: Context) : View(ctx) {
             c.restore()
         }
         c.restore()
-        if (box != null && elapsed < 100 && (vx != 0f || vy != 0f)) postInvalidateOnAnimation()
+        if (box != null && elapsed < 100) postInvalidateOnAnimation()
     }
 
     /** 상자 크기에 맞춘 글자 배치. 한 줄이 상자 높이에 꽉 차는 크기부터, 상자에 들어갈 때까지 줄임. */

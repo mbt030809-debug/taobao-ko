@@ -7,6 +7,9 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -103,8 +106,31 @@ object Zh2Ko {
         "视频" to "동영상",
         "默认" to "기본",
         "领券" to "쿠폰 받기",
-        "已领" to "발급됨"
+        "已领" to "발급됨",
+        "优惠后" to "할인가",
+        "补贴后" to "보조금 적용가",
+        "券后" to "쿠폰 적용가",
+        "淘宝秒杀" to "타오바오 타임세일",
+        "天猫" to "티몰",
+        "消息" to "메시지",
+        "支付支持" to "결제 지원",
+        "猜你喜欢" to "추천 상품"
     )
+
+    // 숫자가 끼는 쇼핑 문구: 기계 번역이 자주 틀려 규칙으로 옮김
+    private val patterns: List<Pair<Regex, (List<String>) -> String>> = listOf(
+        Regex("([0-9.]+)(万?)(\\+?)人付款") to { g -> "${g[1]}${if (g[2].isEmpty()) "" else "만"}${g[3]}명 구매" },
+        Regex("满?[¥￥]([0-9.]+)包邮") to { g -> "¥${g[1]} 이상 무료배송" },
+        Regex("直降([0-9.]+)元") to { g -> "${g[1]}위안 즉시할인" },
+        Regex("官方立减([0-9.]+)%") to { g -> "공식 ${g[1]}% 할인" }
+    )
+
+    // 영어가 섞인 문장에서 번역할 중국어 덩어리(2글자 이상)
+    private val hanRun = Regex("[\\u3400-\\u9fff]{2,}")
+    private val yen = Regex("([0-9][0-9.,]*\\s*)엔")
+
+    /** 마지막 translateBatch에서 온라인·오프라인으로 번역한 조각 수(진단 표시용). */
+    @Volatile var lastEngines = ""
 
     // 같은 문구 반복 번역 방지 (최근 2000개)
     private val cache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
@@ -126,65 +152,78 @@ object Zh2Ko {
         ready = true
     }
 
-    /** 여러 문장을 한 번에 번역해 속도·품질 확보(캐시·사전 우선 → 온라인 배치 → 오프라인 폴백). */
+    /** 여러 문장을 한 번에 번역(사전·규칙·캐시 → 온라인 배치 → 오프라인 폴백). 영어는 그대로 둠. */
     suspend fun translateBatch(texts: List<String>): List<String> {
-        if (texts.isEmpty()) return emptyList()
         val results = arrayOfNulls<String>(texts.size)
-        val pendingIndices = ArrayList<Int>()
-        val pendingBodies = ArrayList<String>()
-        val pendingLeads = ArrayList<String>()
-        val pendingTails = ArrayList<String>()
-
+        // 문장마다 [그대로 둘 조각, 번역할 조각, ...] 으로 나눔 (홀수 번째가 번역 대상)
+        val plans = HashMap<Int, List<String>>()
         for (i in texts.indices) {
-            val raw = texts[i]
-            val trimmed = raw.trim()
+            val trimmed = texts[i].trim()
             if (!hasChinese(trimmed)) {
-                results[i] = raw
+                results[i] = texts[i]
                 continue
             }
-            val g = glossary[trimmed]
-            if (g != null) { results[i] = g; continue }
-            val c = synchronized(cache) { cache[trimmed] }
-            if (c != null) { results[i] = c; continue }
-
-            val (lead, body, tail) = splitEnglishEdges(trimmed)
-            pendingIndices.add(i)
-            pendingLeads.add(lead)
-            pendingBodies.add(body.replace('\n', ' '))
-            pendingTails.add(tail)
+            val known = fixed(trimmed) ?: synchronized(cache) { cache[trimmed] }
+            if (known != null) results[i] = known else plans[i] = split(trimmed)
         }
 
-        if (pendingIndices.isNotEmpty() && useOnline) {
-            val chunkSize = 15
-            var start = 0
-            while (start < pendingIndices.size) {
-                val end = minOf(start + chunkSize, pendingIndices.size)
-                val chunk = pendingBodies.subList(start, end)
-                val online = onlineTranslateBatch(chunk, "zh-CN", "ko")
-                if (online != null && online.size == chunk.size) {
-                    for (k in chunk.indices) {
-                        val idx = pendingIndices[start + k]
-                        val out = pendingLeads[start + k] + online[k].trim() + pendingTails[start + k]
-                        results[idx] = out
-                        synchronized(cache) { cache[texts[idx].trim()] = out }
+        val pieces = plans.values.flatMap { p -> p.filterIndexed { k, _ -> k % 2 == 1 } }.distinct()
+        val done = HashMap<String, String>()
+        for (p in pieces) fixed(p)?.let { done[p] = it }
+        val pending = pieces.filter { it !in done }
+        val online = HashSet<String>()
+        if (useOnline) coroutineScope {
+            val chunks = pending.chunked(15)
+            chunks.map { c -> async { onlineTranslateBatch(c, "zh-CN", "ko") } }.awaitAll()
+                .forEachIndexed { n, out ->
+                    out?.forEachIndexed { k, v ->
+                        done[chunks[n][k]] = v.trim()
+                        online.add(chunks[n][k])
                     }
                 }
-                start = end
-            }
         }
+        var offline = 0
+        val rest = pending.filter { it !in done }
+        if (rest.isNotEmpty() && isReady()) for (p in rest) {
+            done[p] = translator.translate(p).await().trim()
+            offline++
+        }
+        lastEngines = "온라인 ${online.size} · 오프라인 $offline"
 
-        // 온라인에서 못 채운 항목은 ML Kit 오프라인으로 채움
-        for (k in pendingIndices.indices) {
-            val idx = pendingIndices[k]
-            if (results[idx] == null) {
-                val body = pendingBodies[k]
-                val tr = if (isReady()) translator.translate(body).await() else body
-                val out = pendingLeads[k] + tr.trim() + pendingTails[k]
-                results[idx] = out
-                synchronized(cache) { cache[texts[idx].trim()] = out }
-            }
+        for ((i, plan) in plans) {
+            val src = texts[i].trim()
+            var out = plan.mapIndexed { k, p -> if (k % 2 == 1) done[p] ?: p else p }.joinToString("")
+            if (src.any { it in "元¥￥" }) out = yen.replace(out) { it.groupValues[1] + "위안" }
+            results[i] = out
+            // 온라인이 잠깐 실패해 나온 오프라인 결과는 저장하지 않음(다음에 다시 온라인으로)
+            val good = plan.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done && (!useOnline || it in online || fixed(it) != null) }
+            if (good) synchronized(cache) { cache[src] = out }
         }
         return results.mapIndexed { i, v -> v ?: texts[i] }
+    }
+
+    private fun fixed(text: String): String? {
+        glossary[text]?.let { return it }
+        for ((re, f) in patterns) re.matchEntire(text)?.let { return f(it.groupValues) }
+        return null
+    }
+
+    /** 영어가 더 많은 문장은 중국어 덩어리만, 중국어 문장은 앞뒤 영어를 뺀 전체를 번역 대상으로. */
+    private fun split(text: String): List<String> {
+        val flat = text.replace('\n', ' ')
+        if (flat.count { isLatin(it) } > flat.count { isHan(it) }) {
+            val out = ArrayList<String>()
+            var last = 0
+            for (m in hanRun.findAll(flat)) {
+                out.add(flat.substring(last, m.range.first))
+                out.add(m.value)
+                last = m.range.last + 1
+            }
+            out.add(flat.substring(last))
+            return out
+        }
+        val (lead, body, tail) = splitEnglishEdges(flat)
+        return listOf(lead, body, tail)
     }
 
     /** 단건 번역(테스트·샘플용). */
@@ -257,13 +296,16 @@ private suspend fun onlineTranslateBatch(lines: List<String>, sl: String, tl: St
         runCatching {
             val joined = lines.joinToString("\n")
             val q = URLEncoder.encode(joined, "UTF-8")
-            val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=$tl&dt=t&q=$q")
+            val url = URL("https://translate.googleapis.com/translate_a/single")
             val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500
-                readTimeout = 3000
+                connectTimeout = 6000
+                readTimeout = 6000
+                requestMethod = "POST"
+                doOutput = true
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
             try {
+                conn.outputStream.use { it.write("client=gtx&sl=$sl&tl=$tl&dt=t&q=$q".toByteArray()) }
                 if (conn.responseCode != 200) return@withContext null
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val root = JSONArray(body)
@@ -299,7 +341,6 @@ fun hasChinese(s: CharSequence?): Boolean {
     }
     if (han == 0) return false
     if (latin >= 2 && han == 1) return false
-    if (latin >= 4 && latin > han * 3) return false
     return true
 }
 

@@ -84,7 +84,6 @@ class TranslateService : AccessibilityService() {
     private var trackAnchors = mutableMapOf<String, Rect>()
     private var lastCheck = 0L
     private var lastContentFollow = 0L
-    private var lastScroll = 0L
     private var lastScrollKey: String? = null
     private var lastScrollX = -1
     private var lastScrollY = -1
@@ -360,7 +359,8 @@ class TranslateService : AccessibilityService() {
         when (e.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 updateImeMask()
-                if (pkg == packageName || pkg == "com.android.systemui" || pkg == imePackage()) return
+                // 우리 오버레이가 낸 소식만 무시. 우리 설정 화면으로 오면 번역을 지움
+                if ((pkg == packageName && e.className?.toString() != MainActivity::class.java.name) || pkg == "com.android.systemui" || pkg == imePackage()) return
                 val nowTarget = pkg in TARGETS
                 if (nowTarget != inTarget) {
                     inTarget = nowTarget
@@ -378,7 +378,7 @@ class TranslateService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on && isBigScroll(e)) followScroll(e)
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
                 updateImeMask()
-                if (!followByContentChange(e.eventTime)) checkPageChanged()
+                if (!followByContentChange()) checkPageChanged()
             }
         }
     }
@@ -387,7 +387,8 @@ class TranslateService : AccessibilityService() {
         val src = e.source
         if (src != null) {
             val r = Rect().also { src.getBoundsInScreen(it) }
-            if (!r.isEmpty) return r.height() >= screenH * 0.25f || r.width() >= screenW * 0.6f
+            // 너비는 보지 않음: 검색창 추천어처럼 넓고 낮은 칸이 혼자 넘어가며 번역을 계속 취소했음
+            if (!r.isEmpty) return r.height() >= screenH * 0.25f
         }
         // source가 비어 있어도 실제 이동량이 오면 큰 스크롤로 처리
         val hasDelta = (e.scrollDeltaX != -1 && e.scrollDeltaX != 0) || (e.scrollDeltaY != -1 && e.scrollDeltaY != 0)
@@ -406,12 +407,12 @@ class TranslateService : AccessibilityService() {
         val srcBox = src?.let { s -> Rect().also { s.getBoundsInScreen(it) }.takeIf { !it.isEmpty } }
         val box = srcBox ?: Rect(0, 0, screenW, screenH)
         val items = overlay.shown
+        job?.cancel() // 상자가 없어도: 스크롤 전에 캡처한 번역이 옛 자리에 뜨지 않게
         if (items.isEmpty()) {
             handler.removeCallbacks(rerun)
             handler.postDelayed(rerun, 400)
             return
         }
-        job?.cancel()
 
         // 1) 전체 접근성 앵커 노드 비교 (source 우선, 없으면 targetRoot 전체)
         var nowMap = src?.let { collectTrackNodes(it) }.orEmpty()
@@ -460,13 +461,13 @@ class TranslateService : AccessibilityService() {
             if (nowMap.isNotEmpty()) updateTrackAnchors(nowMap)
             else shiftTrackAnchors(moveBox, d.first, d.second)
         }
-        applyScrollShift(items, moveBox, d, moveResult?.fixedKeys.orEmpty(), e.eventTime)
+        applyScrollShift(items, moveBox, d, moveResult?.fixedKeys.orEmpty())
         handler.removeCallbacks(rerun)
         handler.postDelayed(rerun, 400)
     }
 
     /** TYPE_VIEW_SCROLLED 없이 화면 내용만 바뀌며 스크롤되는 뷰(WebView·Weex 등) 대응. */
-    private fun followByContentChange(eventTime: Long): Boolean {
+    private fun followByContentChange(): Boolean {
         val items = overlay.shown
         if (items.isEmpty() || job?.isActive == true) return false
         val now = SystemClock.uptimeMillis()
@@ -484,7 +485,7 @@ class TranslateService : AccessibilityService() {
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
         lastStatus = runInfo + trackInfo
         updateTrackAnchors(nowMap)
-        applyScrollShift(items, moveResult.area, dx to dy, moveResult.fixedKeys, eventTime)
+        applyScrollShift(items, moveResult.area, dx to dy, moveResult.fixedKeys)
         handler.removeCallbacks(rerun)
         handler.postDelayed(rerun, 400)
         return true
@@ -502,9 +503,11 @@ class TranslateService : AccessibilityService() {
         val fixedKeys = HashSet<String>()
         var minTop = Int.MAX_VALUE
         var maxBottom = Int.MIN_VALUE
+        var matched = 0
         for ((k, oldR) in trackAnchors) {
             if (!box.contains(oldR.centerX(), oldR.centerY())) continue
             val newR = nowMap[k] ?: continue
+            matched++
             val dx = newR.left - oldR.left
             val dy = newR.top - oldR.top
             if (abs(dx) + abs(dy) >= 2) {
@@ -515,7 +518,8 @@ class TranslateService : AccessibilityService() {
                 fixedKeys.add(k)
             }
         }
-        if (moved.isEmpty()) return null
+        // 여러 글자가 모두 제자리면 '안 움직임'. null을 주면 이미 옮긴 거리를 이동량으로 또 옮김
+        if (moved.isEmpty()) return if (matched >= 3) AnchorMove(0 to 0, box, fixedKeys) else null
         val delta = medianMove(moved)
         val area = if (minTop < maxBottom) {
             val padY = (40 * resources.displayMetrics.density).toInt()
@@ -541,27 +545,18 @@ class TranslateService : AccessibilityService() {
         return xs[xs.size / 2] to ys[ys.size / 2]
     }
 
-    private fun applyScrollShift(
-        items: List<OverlayView.Item>,
-        box: Rect,
-        d: Pair<Int, Int>?,
-        fixedKeys: Set<String>,
-        eventTime: Long
-    ) {
-        val (dx, dy) = d ?: (0 to 0)
-        val gap = eventTime - lastScroll
-        lastScroll = eventTime
-        val maxV = 6f * resources.displayMetrics.density // 튀는 속도 제한
-        val vx = if (d != null && gap in 1..250) (dx / gap.toFloat()).coerceIn(-maxV, maxV) else 0f
-        val vy = if (d != null && gap in 1..250) (dy / gap.toFloat()).coerceIn(-maxV, maxV) else 0f
+    private fun applyScrollShift(items: List<OverlayView.Item>, box: Rect, d: Pair<Int, Int>?, fixedKeys: Set<String>) {
+        if (d != null && d.first == 0 && d.second == 0) return
+        val moved = HashSet<OverlayView.Item>()
         overlay.follow(items.mapNotNull { it ->
             if (it.key != null && it.key in fixedKeys) return@mapNotNull it // 고정 탭·상단바는 제자리 유지
             if (!box.contains(it.rect.centerX(), it.rect.centerY())) return@mapNotNull it
             if (d == null) return@mapNotNull null // 움직임을 모르면 틀린 자리에 두지 않고 뺌(목록 안만)
-            val r = Rect(it.rect).apply { offset(dx, dy) }
+            val r = Rect(it.rect).apply { offset(d.first, d.second) }
             if (!Rect.intersects(box, r)) null // 목록 밖으로 완전히 나감
-            else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(dx, dy) } })
-        }, box, vx = vx, vy = vy, eventTime = eventTime)
+            else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(d.first, d.second) } })
+                .also { n -> moved.add(n) }
+        }, moved, box, dx = d?.first ?: 0, dy = d?.second ?: 0)
     }
 
     /** 자동 모드: 같은 창 안에서 페이지가 바뀐 경우(탭 이동 등) 글자 구성이 크게 바뀌면 다시 번역. */
@@ -622,10 +617,12 @@ class TranslateService : AccessibilityService() {
                 overlay.visibility = View.INVISIBLE // 번역 상자가 캡처에 안 찍히게
                 val shot = try { delay(80); screenshot() } finally { overlay.visibility = View.VISIBLE }
                 val ime = imeRect()
+                val statusBar = wm.currentWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
                 overlay.setExcludeRect(ime)
                 val root = targetRoot()
                 val nodes = root?.let { collectNodes(it) }.orEmpty()
-                    .filter { ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY()) }
+                    .filter { it.rect.centerY() >= statusBar && (ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY())) }
                 shownTexts = nodes.map { it.text }.toSet()
                 root?.let { updateTrackAnchors(collectTrackNodes(it)) }
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
@@ -633,7 +630,7 @@ class TranslateService : AccessibilityService() {
                 val bmp = shot.bmp
                 val (ocr, srcs, bgs) = try {
                     val ocr = bmp?.let { ocrLines(it) }.orEmpty()
-                        .filter { ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY()) }
+                        .filter { it.rect.centerY() >= statusBar && (ime == null || !ime.contains(it.rect.centerX(), it.rect.centerY())) }
                     val srcs = merge(nodes, ocr, hasShot = bmp != null)
                     Triple(ocr, srcs, srcs.map { s -> bmp?.let { bgColor(it, s.rect) } ?: Color.WHITE })
                 } finally {
@@ -642,7 +639,7 @@ class TranslateService : AccessibilityService() {
                 val items = ArrayList<OverlayView.Item>()
                 addTranslated(srcs, bgs, items, progressive = overlay.shown.isEmpty())
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
-                status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}$capture",
+                status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}(${Zh2Ko.lastEngines})$capture",
                     toast = manual && items.isEmpty())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -664,7 +661,7 @@ class TranslateService : AccessibilityService() {
         val translated = Zh2Ko.translateBatch(src.map { it.text })
         kotlin.coroutines.coroutineContext.ensureActive()
         src.forEachIndexed { i, s ->
-            out.add(OverlayView.Item(s.rect, translated[i], bgs[i], s.anchor?.let { s.text }, s.anchor))
+            if (translated[i].trim() != s.text.trim()) out.add(OverlayView.Item(s.rect, translated[i], bgs[i], s.anchor?.let { s.text }, s.anchor))
         }
         overlay.show(out.toList())
     }
@@ -777,7 +774,8 @@ class TranslateService : AccessibilityService() {
         }
         // 남은 OCR 줄 = 그림 속 글자. 이미 그린 상자와 겹치면 같은 글자로 보고 뺌
         ocr.forEachIndexed { i, o ->
-            if (!used[i] && out.none { overlapArea(it.rect, o.rect) >= 0.3f }) out.add(o)
+            // 한자 1글자뿐인 줄은 아이콘·기호를 잘못 읽은 것일 때가 많아 뺌
+            if (!used[i] && o.text.count { hasChinese(it.toString()) } >= 2 && out.none { overlapArea(it.rect, o.rect) >= 0.3f }) out.add(o)
         }
         return out
     }
