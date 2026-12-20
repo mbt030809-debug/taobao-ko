@@ -95,6 +95,7 @@ class TranslateService : AccessibilityService() {
     override fun onServiceConnected() {
         running = true
         Zh2Ko.useOnline = prefs.getBoolean(KEY_ONLINE, true)
+        Zh2Ko.load(filesDir)
         Zh2Ko.setKey(prefs.getString(KEY_GEMINI, "").orEmpty())
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         overlay = OverlayView(this)

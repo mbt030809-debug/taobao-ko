@@ -24,6 +24,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Zh2Ko.load(filesDir)
         val pad = (16 * resources.displayMetrics.density).toInt()
         status = TextView(this)
         val guide = TextView(this).apply {
@@ -145,6 +146,7 @@ class MainActivity : Activity() {
             val useOnline = Zh2Ko.useOnline
             Zh2Ko.useOnline = true
             val ko = try {
+                Zh2Ko.forget("2026新款无线蓝牙耳机 超长续航")
                 Zh2Ko.translate("2026新款无线蓝牙耳机 超长续航")
             } catch (e: Exception) {
                 e.message.orEmpty()

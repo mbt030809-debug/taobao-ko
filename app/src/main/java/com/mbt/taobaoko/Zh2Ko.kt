@@ -13,9 +13,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 
 /**
  * 중국어 → 한국어 번역.
@@ -24,6 +28,7 @@ import java.net.URLEncoder
  * 3) 오프라인이거나 차단(중국 등) 시 ML Kit 온디바이스 모델로 자동 전환
  */
 object Zh2Ko {
+    private const val MAX_SAVED = 5000
     @Volatile var useOnline = true
     @Volatile var geminiKey = "" // 앱 첫 화면에서 넣음. 비어 있으면 Gemini 를 쓰지 않음
     @Volatile var geminiPausedUntil = 0L // 한도 초과·키 오류 뒤 잠시 안 부름
@@ -31,16 +36,75 @@ object Zh2Ko {
 
     // Gemini 가 번역한 조각. 응답이 오기 전에 화면이 움직여도 받은 결과는 남음(한도 절약)
     val geminiCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 2000
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > MAX_SAVED
+    }
+
+    private var file: File? = null
+    private var keyHash = "".hashCode() // 저장된 번역을 만들 때 쓴 키
+    private val saver = Executors.newSingleThreadScheduledExecutor()
+    private val saveQueued = AtomicBoolean()
+
+    /** 폰에 저장해 둔 번역을 읽음. setKey 보다 먼저 부름. */
+    @Synchronized
+    fun load(dir: File) {
+        if (file != null) return
+        val f = File(dir, "translations.json")
+        file = f
+        if (!f.exists()) return
+        try {
+            val json = JSONObject(f.readText())
+            keyHash = json.getInt("key")
+            fun read(name: String, into: MutableMap<String, String>) {
+                val list = json.getJSONArray(name)
+                synchronized(into) {
+                    for (i in 0 until list.length()) list.getJSONArray(i).let { into[it.getString(0)] = it.getString(1) }
+                }
+            }
+            read("gemini", geminiCache)
+            read("all", cache)
+        } catch (e: Exception) {
+            f.delete() // 깨진 파일은 버림
+        }
     }
 
     /** 키를 바꾸면 이전 번역을 버림. */
+    @Synchronized
     fun setKey(key: String) {
         geminiKey = key.trim()
         geminiPausedUntil = 0L
         geminiError = ""
+        if (geminiKey.hashCode() == keyHash) return
+        keyHash = geminiKey.hashCode()
         synchronized(cache) { cache.clear() }
         synchronized(geminiCache) { geminiCache.clear() }
+        scheduleSave()
+    }
+
+    /** 이 글의 저장된 번역만 지움(키 시험이 저장본을 돌려주지 않게). */
+    fun forget(text: String) {
+        synchronized(cache) { cache.remove(text) }
+        synchronized(geminiCache) { split(text).forEach { geminiCache.remove(it) } }
+    }
+
+    /** 잠시 모았다가 한 번에 저장. */
+    fun scheduleSave() {
+        if (file != null && saveQueued.compareAndSet(false, true)) saver.schedule(::save, 3, TimeUnit.SECONDS)
+    }
+
+    private fun save() {
+        saveQueued.set(false)
+        val f = file ?: return
+        try {
+            fun dump(map: Map<String, String>) = synchronized(map) {
+                JSONArray().also { list -> map.entries.forEach { list.put(JSONArray().put(it.key).put(it.value)) } }
+            }
+            val json = JSONObject().put("key", keyHash).put("gemini", dump(geminiCache)).put("all", dump(cache))
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(json.toString())
+            tmp.renameTo(f)
+        } catch (e: Exception) {
+            // 저장 실패: 메모리 캐시로 계속 씀
+        }
     }
 
     private val translator = Translation.getClient(
@@ -131,7 +195,69 @@ object Zh2Ko {
         "天猫" to "티몰",
         "消息" to "메시지",
         "支付支持" to "결제 지원",
-        "猜你喜欢" to "추천 상품"
+        "猜你喜欢" to "추천 상품",
+        "限时秒杀" to "타임세일",
+        "秒杀" to "타임세일",
+        "宝贝详情" to "상품 상세",
+        "商品详情" to "상품 상세",
+        "图文详情" to "상세 설명",
+        "看了又看" to "함께 본 상품",
+        "看了还看" to "함께 본 상품",
+        "跨店满减" to "여러 상점 합산 할인",
+        "百搭" to "아무 데나 잘 어울림",
+        "宝贝" to "상품",
+        "亲" to "고객님",
+        "全国包邮" to "전국 무료배송",
+        "运费" to "배송비",
+        "运费险" to "반품 배송비 보험",
+        "假一赔十" to "가품 시 10배 보상",
+        "正品保障" to "정품 보장",
+        "七天无理由退货" to "7일 무료 반품",
+        "七天无理由" to "7일 무료 반품",
+        "极速退款" to "빠른 환불",
+        "先用后付" to "먼저 쓰고 나중 결제",
+        "花呗分期" to "화베이 할부",
+        "分期免息" to "무이자 할부",
+        "月销" to "월 판매",
+        "已售" to "판매됨",
+        "库存" to "재고",
+        "缺货" to "품절",
+        "已售罄" to "품절",
+        "补货中" to "재입고 중",
+        "定金" to "예약금",
+        "尾款" to "잔금",
+        "付定金" to "예약금 결제",
+        "满减优惠" to "금액별 할인",
+        "优惠券" to "쿠폰",
+        "红包" to "적립 쿠폰",
+        "大促" to "대형 할인 행사",
+        "百亿补贴" to "100억 보조금",
+        "聚划算" to "특가 모음",
+        "直播" to "라이브 방송",
+        "直播中" to "방송 중",
+        "客服咨询" to "상담하기",
+        "联系卖家" to "판매자 문의",
+        "官方自营" to "공식 직영",
+        "天猫超市" to "티몰 마트",
+        "收货地址" to "배송지",
+        "提交订单" to "주문하기",
+        "实付款" to "결제 금액",
+        "合计" to "합계",
+        "结算" to "결제하기",
+        "再次购买" to "다시 구매",
+        "查看物流" to "배송 조회",
+        "确认收货" to "수령 확인",
+        "申请退款" to "환불 신청",
+        "订单详情" to "주문 상세",
+        "均码" to "프리 사이즈",
+        "加绒" to "기모",
+        "加厚" to "두꺼운 타입",
+        "纯棉" to "순면",
+        "宽松" to "루즈핏",
+        "修身" to "슬림핏",
+        "爆款" to "히트 상품",
+        "清仓" to "재고 정리",
+        "拼单" to "공동구매"
     )
 
     // 숫자가 끼는 쇼핑 문구: 기계 번역이 자주 틀려 규칙으로 옮김
@@ -139,7 +265,13 @@ object Zh2Ko {
         Regex("([0-9.]+)(万?)(\\+?)人付款") to { g -> "${g[1]}${if (g[2].isEmpty()) "" else "만"}${g[3]}명 구매" },
         Regex("满?[¥￥]([0-9.]+)包邮") to { g -> "¥${g[1]} 이상 무료배송" },
         Regex("直降([0-9.]+)元") to { g -> "${g[1]}위안 즉시할인" },
-        Regex("官方立减([0-9.]+)%") to { g -> "공식 ${g[1]}% 할인" }
+        Regex("官方立减([0-9.]+)%") to { g -> "공식 ${g[1]}% 할인" },
+        Regex("月销([0-9.]+)(万?)(\\+?)") to { g -> "월 판매 ${g[1]}${if (g[2].isEmpty()) "" else "만"}${g[3]}" },
+        Regex("已售([0-9.]+)(万?)(\\+?)件?") to { g -> "${g[1]}${if (g[2].isEmpty()) "" else "만"}${g[3]}개 판매" },
+        Regex("已有([0-9.]+)(万?)(\\+?)人加购") to { g -> "${g[1]}${if (g[2].isEmpty()) "" else "만"}${g[3]}명이 장바구니에 담음" },
+        Regex("(?:店铺)?好评率([0-9.]+)%") to { g -> "호평률 ${g[1]}%" },
+        Regex("领券减([0-9.]+)元?") to { g -> "쿠폰 ${g[1]}위안 할인" },
+        Regex("(?:预计)?([0-9]+)小时内发货") to { g -> "${g[1]}시간 내 발송" }
     )
 
     // 영어가 섞인 문장에서 번역할 중국어 덩어리(2글자 이상)
@@ -149,9 +281,9 @@ object Zh2Ko {
     /** 마지막 translateBatch에서 온라인·오프라인으로 번역한 조각 수(진단 표시용). */
     @Volatile var lastEngines = ""
 
-    // 같은 문구 반복 번역 방지 (최근 2000개)
+    // 같은 문구 반복 번역 방지 (최근 것부터 남김, 폰에 저장)
     private val cache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 2000
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > MAX_SAVED
     }
 
     /** 중국어·한국어 모델이 폰에 받아져 있는지. */
@@ -239,7 +371,7 @@ object Zh2Ko {
         val backup = HashSet<String>()
         for ((p, v) in draft) if (p !in done) {
             done[p] = v
-            if (useGemini) backup.add(p) else online.add(p)
+            if (geminiKey.isNotEmpty()) backup.add(p) else online.add(p) // 키가 있으면 Google 결과는 저장 안 함
         }
         var offline = 0
         val rest = pending.filter { it !in done }
@@ -256,7 +388,10 @@ object Zh2Ko {
             results[i] = out
             // 온라인이 잠깐 실패해 나온 오프라인 결과는 저장하지 않음(다음에 다시 온라인으로)
             val good = plan.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done && (!useOnline || it in online || fixed(it) != null) }
-            if (good) synchronized(cache) { cache[src] = out }
+            if (good) {
+                synchronized(cache) { cache[src] = out }
+                scheduleSave()
+            }
         }
         return results.mapIndexed { i, v -> v ?: texts[i] }
     }
@@ -443,6 +578,7 @@ private suspend fun geminiTranslate(lines: List<String>, key: String): List<Stri
             }
             val out = List(arr.length()) { arr.getString(it) }
             synchronized(Zh2Ko.geminiCache) { lines.forEachIndexed { i, l -> Zh2Ko.geminiCache[l] = out[i] } }
+            Zh2Ko.scheduleSave()
             Zh2Ko.geminiError = ""
             out
         } catch (e: Exception) {
