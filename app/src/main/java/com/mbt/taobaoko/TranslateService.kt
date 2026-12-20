@@ -67,7 +67,8 @@ class TranslateService : AccessibilityService() {
         const val KEY_ONLINE = "online" // 고품질 온라인 번역 우선 사용
     }
 
-    private data class Src(val rect: Rect, val text: String)
+    // desc: 화면에 안 보이는 설명 글(아이콘 버튼 등). 그 자리에 실제 글자가 찍혀 있을 때만 그림
+    private data class Src(val rect: Rect, val text: String, val desc: Boolean = false)
 
     private lateinit var wm: WindowManager
     private lateinit var overlay: OverlayView
@@ -505,7 +506,7 @@ class TranslateService : AccessibilityService() {
                 // 먼저: 전에 번역한 작은 글자 칸은 OCR을 기다리지 않고 바로 띄움
                 if (overlay.shown.isEmpty()) {
                     val maxH = 48 * resources.displayMetrics.density
-                    showKnown(nodes.filter { it.rect.height() <= maxH }, bmp)
+                    showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH }, bmp)
                 }
                 val tNodes = SystemClock.uptimeMillis()
                 val (ocr, srcs, bgs) = try {
@@ -604,7 +605,7 @@ class TranslateService : AccessibilityService() {
                 val raw = Rect().also { n.getBoundsInScreen(it) }
                 if (!raw.isEmpty && Rect.intersects(raw, screen)) {
                     val clipped = Rect(raw).apply { intersect(screen) }
-                    out.add(Src(clipped, t!!))
+                    out.add(Src(clipped, t!!, desc = n.text.isNullOrBlank()))
                 }
             }
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
@@ -635,8 +636,8 @@ class TranslateService : AccessibilityService() {
                     hanShare(ocr[i].text, n.text) >= 0.6f
             }
             if (mine.isEmpty()) {
-                // OCR이 못 찾은 글자: 칸이 작아 위치를 믿을 만할 때만 칸 자리에 그림
-                if (!hasShot || n.rect.height() <= maxNodeH) out.add(n)
+                // OCR이 못 찾은 글자: 칸이 작아 위치를 믿을 만할 때만 칸 자리에 그림(설명 글은 안 그림)
+                if (!hasShot || (!n.desc && n.rect.height() <= maxNodeH)) out.add(n)
                 continue
             }
             mine.forEach { used[it] = true }
