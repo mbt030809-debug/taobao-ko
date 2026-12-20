@@ -142,8 +142,10 @@ object Zh2Ko {
                 results[i] = raw
                 continue
             }
-            glossary[trimmed]?.let { results[i] = it; continue }
-            synchronized(cache) { cache[trimmed] }?.let { results[i] = it; continue }
+            val g = glossary[trimmed]
+            if (g != null) { results[i] = g; continue }
+            val c = synchronized(cache) { cache[trimmed] }
+            if (c != null) { results[i] = c; continue }
 
             val (lead, body, tail) = splitEnglishEdges(trimmed)
             pendingIndices.add(i)
