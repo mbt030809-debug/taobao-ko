@@ -172,7 +172,7 @@ class TranslateService : AccessibilityService() {
 
         button.setOnTouchListener { _, e ->
             when (e.action) {
-                MotionEvent.ACTION_OUTSIDE -> if (on && inTarget && !onEngButton(e)) screenMoving()
+                MotionEvent.ACTION_OUTSIDE -> if (on && inTarget && !onEngButton(e)) screenMoving("터치")
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y
                     dragging = false; slopExceeded = false
@@ -349,7 +349,8 @@ class TranslateService : AccessibilityService() {
     }
 
     /** 터치·스크롤: 상자를 바로 지우고, 조용해지면 다시 번역. 움직이는 동안은 계속 미뤄짐. */
-    private fun screenMoving() {
+    private fun screenMoving(why: String) {
+        log("원인 $why")
         if (overlay.shown.isNotEmpty()) log("움직임: 지움 ${overlay.shown.size}")
         clear()
         handler.postDelayed(rerun, SETTLE_MS)
@@ -381,7 +382,7 @@ class TranslateService : AccessibilityService() {
             }
             // 배너·글자 흐름 같은 작은 자동 스크롤은 무시하고, 사용자가 목록을 넘길 때만
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on) {
-                if (!(e.scrollDeltaX == 0 && e.scrollDeltaY == 0) && isBigScroll(e)) screenMoving()
+                if (!(e.scrollDeltaX == 0 && e.scrollDeltaY == 0) && isBigScroll(e)) screenMoving("스크롤 ${e.className?.toString()?.substringAfterLast('.')} d=${e.scrollDeltaY} y=${e.scrollY}")
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
                 updateImeMask()
