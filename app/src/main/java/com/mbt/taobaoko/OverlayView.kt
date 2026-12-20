@@ -52,20 +52,11 @@ class OverlayView(ctx: Context) : View(ctx) {
             .build()
     }
 
-    /**
-     * 주석 글자 배치. 원문 글자보다 작게(8~11dp). 아래가 비어 있으면 두 줄까지,
-     * 좁으면 한 줄로 하고 글자를 줄여 봄(그래도 길면 …).
-     */
+    /** 주석 글자 배치. 크기는 모두 같음(10dp). 아래가 비어 있으면 두 줄까지, 길면 … */
     private fun fit(text: String, r: Rect, space: Int): StaticLayout {
+        val size = 10 * dp
         val w = max(r.width(), (48 * dp).toInt())
-        var size = (r.height() * 0.6f).coerceIn(8 * dp, 11 * dp)
-        val lines = if (space >= size * 2.4f) 2 else 1
-        var l = makeLayout(text, w, size, lines)
-        while (l.getEllipsisCount(l.lineCount - 1) > 0 && size > 7 * dp) {
-            size = max(7 * dp, size * 0.9f)
-            l = makeLayout(text, w, size, lines)
-        }
-        return l
+        return makeLayout(text, w, size, if (space >= size * 2.4f) 2 else 1)
     }
 
     override fun onDraw(c: Canvas) {
