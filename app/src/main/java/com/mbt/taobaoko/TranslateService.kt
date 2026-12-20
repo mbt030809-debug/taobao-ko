@@ -101,6 +101,9 @@ class TranslateService : AccessibilityService() {
     private var trackAnchors = mutableMapOf<String, Rect>()
     private var lastCheck = 0L
     private var lastContentFollow = 0L
+    private var lastAnchorMove = 0L
+    // 스크롤되는 목록 칸. 이 안의 상자만 옮김(위 검색줄·아래 탭은 고정)
+    private var listBox: Rect? = null
     private var lastScrollKey: String? = null
     private var lastScrollX = -1
     private var lastScrollY = -1
@@ -360,6 +363,7 @@ class TranslateService : AccessibilityService() {
         shownTexts = emptySet()
         trackAnchors.clear()
         resetScrollState()
+        listBox = null
     }
 
     private fun resetScrollState() {
@@ -429,7 +433,9 @@ class TranslateService : AccessibilityService() {
     private fun followScroll(e: AccessibilityEvent) {
         val src = e.source
         val srcBox = src?.let { s -> Rect().also { s.getBoundsInScreen(it) }.takeIf { !it.isEmpty } }
-        val box = srcBox ?: Rect(0, 0, screenW, screenH)
+        // 세로로 큰 칸의 이벤트면 그 칸이 목록. 화면 전체를 덮는 칸(바깥 ViewPager 등)은 쓰지 않음
+        if (srcBox != null && srcBox.height() in (screenH * 2 / 5)..(screenH * 9 / 10)) listBox = Rect(srcBox)
+        val box = listBox ?: srcBox ?: Rect(0, 0, screenW, screenH)
         val items = overlay.shown
         job?.cancel() // 상자가 없어도: 스크롤 전에 캡처한 번역이 옛 자리에 뜨지 않게
         if (items.isEmpty()) {
@@ -469,13 +475,16 @@ class TranslateService : AccessibilityService() {
             lastScrollY = curY
         }
 
+        // 방금 글자 위치로 옮겼다면 이벤트의 이동량은 같은 움직임이라 다시 쓰지 않음
+        val justMoved = SystemClock.uptimeMillis() - lastAnchorMove < 200
         val d = when {
             moveResult != null -> moveResult.delta
+            justMoved -> 0 to 0
             deltaMove != null -> deltaMove
             absMove != null -> absMove
             else -> null
         }
-        val moveBox = srcBox ?: moveResult?.area ?: box
+        val moveBox = box
 
         if (moveResult != null) followByText++ else if (d != null) followByDelta++ else followNone++
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
@@ -502,7 +511,8 @@ class TranslateService : AccessibilityService() {
         val root = targetRoot() ?: return false
         val screen = Rect(0, 0, screenW, screenH)
         val nowMap = collectTrackNodes(root)
-        val moveResult = computeAnchorMove(nowMap, screen)
+        val area = listBox ?: screen
+        val moveResult = computeAnchorMove(nowMap, area)
         log("내용 이동=${moveResult?.delta} $anchorInfo")
         if (moveResult == null) return false
         val (dx, dy) = moveResult.delta
@@ -512,13 +522,14 @@ class TranslateService : AccessibilityService() {
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
         lastStatus = runInfo + trackInfo
         updateTrackAnchors(nowMap)
-        applyScrollShift(items, moveResult.area, dx to dy, moveResult.fixedKeys)
+        lastAnchorMove = now
+        applyScrollShift(items, area, dx to dy, moveResult.fixedKeys)
         handler.removeCallbacks(rerun)
         handler.postDelayed(rerun, 400)
         return true
     }
 
-    private data class AnchorMove(val delta: Pair<Int, Int>, val area: Rect, val fixedKeys: Set<String>)
+    private data class AnchorMove(val delta: Pair<Int, Int>, val fixedKeys: Set<String>)
 
     /**
      * trackAnchors와 현재 화면 노드를 비교해 실제 스크롤 이동량을 구함.
@@ -530,8 +541,6 @@ class TranslateService : AccessibilityService() {
         if (nowMap.isEmpty() || trackAnchors.isEmpty()) return null
         val moved = ArrayList<Pair<Int, Int>>()
         val fixedKeys = HashSet<String>()
-        var minTop = Int.MAX_VALUE
-        var maxBottom = Int.MIN_VALUE
         var matched = 0
         for ((k, oldR) in trackAnchors) {
             if (!box.contains(oldR.centerX(), oldR.centerY())) continue
@@ -539,23 +548,14 @@ class TranslateService : AccessibilityService() {
             matched++
             val dx = newR.left - oldR.left
             val dy = newR.top - oldR.top
-            if (abs(dx) + abs(dy) >= 2) {
-                moved.add(dx to dy)
-                if (oldR.top < minTop) minTop = oldR.top
-                if (oldR.bottom > maxBottom) maxBottom = oldR.bottom
-            } else {
-                fixedKeys.add(k)
-            }
+            if (abs(dx) + abs(dy) >= 2) moved.add(dx to dy) else fixedKeys.add(k)
         }
         anchorInfo = "같음=$matched 움직임=${moved.size}"
-        // 여러 글자가 모두 제자리면 '안 움직임'. null을 주면 이미 옮긴 거리를 이동량으로 또 옮김
-        if (moved.isEmpty()) return if (matched >= 3) AnchorMove(0 to 0, box, fixedKeys) else null
-        val delta = medianMove(moved)
-        val area = if (minTop < maxBottom) {
-            val padY = (40 * resources.displayMetrics.density).toInt()
-            Rect(box.left, (minTop - padY).coerceAtLeast(box.top), box.right, (maxBottom + padY).coerceAtMost(box.bottom))
-        } else box
-        return AnchorMove(delta, area, fixedKeys)
+        // 한두 글자만 움직인 것은 배너·추천어가 혼자 도는 것. '안 움직임'으로 봄
+        if (moved.size < 3 && moved.size * 2 <= matched) {
+            return if (matched >= 3) AnchorMove(0 to 0, fixedKeys) else null
+        }
+        return AnchorMove(medianMove(moved), fixedKeys)
     }
 
     private fun updateTrackAnchors(nowMap: Map<String, Rect>) {
@@ -583,7 +583,7 @@ class TranslateService : AccessibilityService() {
             if (!box.contains(it.rect.centerX(), it.rect.centerY())) return@mapNotNull it
             if (d == null) return@mapNotNull null // 움직임을 모르면 틀린 자리에 두지 않고 뺌(목록 안만)
             val r = Rect(it.rect).apply { offset(d.first, d.second) }
-            if (!Rect.intersects(box, r)) null // 목록 밖으로 완전히 나감
+            if (!box.contains(r.centerX(), r.centerY())) null // 목록 밖으로 나감(고정 줄 위에 남기지 않음)
             else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(d.first, d.second) } })
                 .also { n -> moved.add(n) }
         }, moved, box, dx = d?.first ?: 0, dy = d?.second ?: 0)
@@ -680,6 +680,8 @@ class TranslateService : AccessibilityService() {
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                 shownTexts = nodes.map { it.text }.toSet()
                 root?.let { updateTrackAnchors(collectTrackNodes(it)) }
+                listBox = root?.let { findListBox(it) }
+                log("목록 칸 ${listBox?.toShortString()}")
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
                     ?: ", 캡처 실패(코드 ${shot.error})"
                 val bmp = shot.bmp
@@ -747,6 +749,24 @@ class TranslateService : AccessibilityService() {
         runInfo = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date()) + " " + msg
         lastStatus = runInfo + trackInfo
         if (toast) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    /** 화면에서 가장 큰 세로 목록 칸(옆으로 넘기는 ViewPager·가로 목록은 뺌). */
+    private fun findListBox(root: AccessibilityNodeInfo): Rect? {
+        var best: Rect? = null
+        fun walk(n: AccessibilityNodeInfo) {
+            if (!n.isVisibleToUser) return
+            val cls = n.className?.toString().orEmpty()
+            if (n.isScrollable && !cls.contains("Pager") && !cls.contains("Horizontal")) {
+                val r = Rect().also { n.getBoundsInScreen(it) }
+                if (r.intersect(0, 0, screenW, screenH) && r.height() >= screenH * 0.4f &&
+                    r.height().toLong() * r.width() > (best?.let { it.height().toLong() * it.width() } ?: 0L)
+                ) best = r
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
+        }
+        walk(root)
+        return best
     }
 
     /** 스크롤 추적용: 화면에 보이는 모든 고유 텍스트·설명 노드(중국어·가격·숫자·영문 포함)의 원본 좌표. */
