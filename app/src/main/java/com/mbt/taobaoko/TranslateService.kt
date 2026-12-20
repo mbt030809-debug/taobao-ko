@@ -107,6 +107,7 @@ class TranslateService : AccessibilityService() {
     private var contentDy = 0
     // 스크롤되는 목록 칸. 이 안의 상자만 옮김(위 검색줄·아래 탭은 고정)
     private var listBox: Rect? = null
+    private var listSendsDelta = false // RecyclerView: 이동량 이벤트를 보내므로 그것만 씀
     private var lastScrollKey: String? = null
     private var lastScrollX = -1
     private var lastScrollY = -1
@@ -367,6 +368,7 @@ class TranslateService : AccessibilityService() {
         trackAnchors.clear()
         resetScrollState()
         listBox = null
+        listSendsDelta = false
     }
 
     private fun resetScrollState() {
@@ -488,7 +490,10 @@ class TranslateService : AccessibilityService() {
             else -> null
         }
         val moveBox = box
-        if (deltaMove != null) { lastDeltaScroll = now; contentDx = 0; contentDy = 0 }
+        if (deltaMove != null) {
+            lastDeltaScroll = now; contentDx = 0; contentDy = 0
+            if (e.className?.toString()?.contains("RecyclerView") == true) listSendsDelta = true
+        }
 
         if (deltaMove != null) followByDelta++ else if (d != null) followByText++ else followNone++
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
@@ -509,6 +514,7 @@ class TranslateService : AccessibilityService() {
         val items = overlay.shown
         if (items.isEmpty() || job?.isActive == true) return false
         val now = SystemClock.uptimeMillis()
+        if (listSendsDelta) return false
         if (now - lastDeltaScroll < 500) return true // 이동량 이벤트가 오는 중이면 그쪽만 씀
         if (now - lastContentFollow < 33) return false
         lastContentFollow = now
@@ -595,6 +601,7 @@ class TranslateService : AccessibilityService() {
             else it.copy(rect = r, anchor = it.anchor?.let { a -> Rect(a).apply { offset(d.first, d.second) } })
                 .also { n -> moved.add(n) }
         }, moved, box, dx = d?.first ?: 0, dy = d?.second ?: 0)
+        log("옮김 ${d?.second} 상자=${moved.size} 첫=${moved.minOfOrNull { it.rect.top }}")
     }
 
     /** 자동 모드: 같은 창 안에서 페이지가 바뀐 경우(탭 이동 등) 글자 구성이 크게 바뀌면 다시 번역. */
@@ -762,11 +769,13 @@ class TranslateService : AccessibilityService() {
     /** 화면에서 가장 큰 세로 목록 칸(옆으로 넘기는 ViewPager·가로 목록은 뺌). */
     private fun findListBox(root: AccessibilityNodeInfo): Rect? {
         var best: Rect? = null
+        val recyclers = HashSet<Rect>()
         fun walk(n: AccessibilityNodeInfo) {
             if (!n.isVisibleToUser) return
             val cls = n.className?.toString().orEmpty()
             if (n.isScrollable && !cls.contains("Pager") && !cls.contains("Horizontal")) {
                 val r = Rect().also { n.getBoundsInScreen(it) }
+                if (cls.contains("RecyclerView")) recyclers.add(r)
                 if (r.intersect(0, 0, screenW, screenH) && r.height() >= screenH * 0.4f &&
                     r.height().toLong() * r.width() > (best?.let { it.height().toLong() * it.width() } ?: 0L)
                 ) best = r
@@ -774,6 +783,7 @@ class TranslateService : AccessibilityService() {
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
         }
         walk(root)
+        listSendsDelta = best != null && best in recyclers
         return best
     }
 
