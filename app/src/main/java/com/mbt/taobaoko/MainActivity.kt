@@ -18,13 +18,11 @@ import kotlinx.coroutines.launch
 class MainActivity : Activity() {
     private val scope = CoroutineScope(Dispatchers.Main)
     private lateinit var status: TextView
-    private lateinit var traceView: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = (16 * resources.displayMetrics.density).toInt()
         status = TextView(this)
-        traceView = TextView(this).apply { textSize = 10f; setTextIsSelectable(true) }
         val guide = TextView(this).apply {
             text = """
                 사용 순서
@@ -66,7 +64,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(status)
-            addView(traceView)
             addView(download)
             addView(a11y)
             addView(auto)
@@ -85,7 +82,6 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        traceView.text = TranslateService.traceText()
         refresh()
     }
 

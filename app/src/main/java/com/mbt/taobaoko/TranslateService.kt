@@ -58,21 +58,9 @@ class TranslateService : AccessibilityService() {
         @Volatile var lastStatus = "아직 실행 기록 없음" // 앱 첫 화면에 표시
         const val PREFS = "settings"
 
-        // 진단 기록(최근 45줄, 종류·숫자만). 같은 줄이 이어지면 횟수만 늘림.
-        private val trace = ArrayList<Pair<String, Int>>()
-        private var traceTimes = ArrayList<Long>()
+        // 진단용: adb logcat -s tbko (이벤트 종류·숫자만, 화면 글은 남기지 않음)
         fun log(line: String) {
             android.util.Log.d("tbko", line)
-            if (trace.lastOrNull()?.first == line) trace[trace.lastIndex] = line to trace.last().second + 1
-            else {
-                trace.add(line to 1)
-                traceTimes.add(SystemClock.uptimeMillis())
-                if (trace.size > 45) { trace.removeAt(0); traceTimes.removeAt(0) }
-            }
-        }
-        fun traceText() = trace.indices.joinToString("\n") { i ->
-            val gap = if (i == 0) 0 else traceTimes[i] - traceTimes[i - 1]
-            "+$gap ${trace[i].first}" + if (trace[i].second > 1) " x${trace[i].second}" else ""
         }
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
         const val KEY_ONLINE = "online" // 고품질 온라인 번역 우선 사용
@@ -617,6 +605,10 @@ class TranslateService : AccessibilityService() {
         if (same < maxOf(texts.size, shownTexts.size) / 2) {
             log("페이지바뀜 판정 $same/${texts.size}/${shownTexts.size}")
             schedule()
+        } else if (shownTexts.size - same >= 4) {
+            // 팝업 닫기처럼 번역해 둔 글 여러 개가 사라짐: 상자를 둔 채 다시 번역해 바꿔 끼움
+            log("글 사라짐 ${shownTexts.size - same}/${shownTexts.size}")
+            handler.postDelayed(rerun, 700)
         }
     }
 
