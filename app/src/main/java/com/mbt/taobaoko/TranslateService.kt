@@ -57,6 +57,22 @@ class TranslateService : AccessibilityService() {
         @Volatile var running = false
         @Volatile var lastStatus = "아직 실행 기록 없음" // 앱 첫 화면에 표시
         const val PREFS = "settings"
+
+        // 진단 기록(최근 45줄, 종류·숫자만). 같은 줄이 이어지면 횟수만 늘림.
+        private val trace = ArrayList<Pair<String, Int>>()
+        private var traceTimes = ArrayList<Long>()
+        fun log(line: String) {
+            if (trace.lastOrNull()?.first == line) trace[trace.lastIndex] = line to trace.last().second + 1
+            else {
+                trace.add(line to 1)
+                traceTimes.add(SystemClock.uptimeMillis())
+                if (trace.size > 45) { trace.removeAt(0); traceTimes.removeAt(0) }
+            }
+        }
+        fun traceText() = trace.indices.joinToString("\n") { i ->
+            val gap = if (i == 0) 0 else traceTimes[i] - traceTimes[i - 1]
+            "+$gap ${trace[i].first}" + if (trace[i].second > 1) " x${trace[i].second}" else ""
+        }
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
         const val KEY_ONLINE = "online" // 고품질 온라인 번역 우선 사용
     }
@@ -335,6 +351,7 @@ class TranslateService : AccessibilityService() {
     }
 
     private fun clear() {
+        if (overlay.shown.isNotEmpty()) log("지움 ${overlay.shown.size}")
         handler.removeCallbacks(rerun)
         job?.cancel()
         button.text = "한"
@@ -371,11 +388,17 @@ class TranslateService : AccessibilityService() {
                     if (inTarget && prefs.getBoolean(KEY_AUTO, true)) on = true
                     paintButton()
                 }
+                log("창바뀜 ${pkg.substringAfterLast('.')} ${e.className?.toString()?.substringAfterLast('.')}")
                 resetScrollState()
                 if (inTarget) schedule() else clear()
             }
             // 배너·글자 흐름 같은 작은 자동 스크롤은 무시하고, 사용자가 목록을 넘길 때만
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on && isBigScroll(e)) followScroll(e)
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on) {
+                val big = isBigScroll(e)
+                val h = e.source?.let { s -> Rect().also { s.getBoundsInScreen(it) }.height() }
+                log("스크롤 ${e.className?.toString()?.substringAfterLast('.')} h=$h d=${e.scrollDeltaX},${e.scrollDeltaY} y=${e.scrollY} ${if (big) "큼" else "무시"}")
+                if (big) followScroll(e)
+            }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
                 updateImeMask()
                 if (!followByContentChange()) checkPageChanged()
@@ -461,6 +484,7 @@ class TranslateService : AccessibilityService() {
             if (nowMap.isNotEmpty()) updateTrackAnchors(nowMap)
             else shiftTrackAnchors(moveBox, d.first, d.second)
         }
+        log("따라감 $d $anchorInfo 상자=${items.size}")
         applyScrollShift(items, moveBox, d, moveResult?.fixedKeys.orEmpty())
         handler.removeCallbacks(rerun)
         handler.postDelayed(rerun, 400)
@@ -477,7 +501,9 @@ class TranslateService : AccessibilityService() {
         val root = targetRoot() ?: return false
         val screen = Rect(0, 0, screenW, screenH)
         val nowMap = collectTrackNodes(root)
-        val moveResult = computeAnchorMove(nowMap, screen) ?: return false
+        val moveResult = computeAnchorMove(nowMap, screen)
+        log("내용 이동=${moveResult?.delta} $anchorInfo")
+        if (moveResult == null) return false
         val (dx, dy) = moveResult.delta
         if (abs(dx) + abs(dy) < 3) return false
 
@@ -497,6 +523,8 @@ class TranslateService : AccessibilityService() {
      * trackAnchors와 현재 화면 노드를 비교해 실제 스크롤 이동량을 구함.
      * 상·하단 고정 탭(이동량 0)이 중간값을 0으로 끌어내리지 않도록 움직인 노드만으로 중간값 계산.
      */
+    private var anchorInfo = "" // 진단: 같은 글자 수와 그중 움직인 수
+
     private fun computeAnchorMove(nowMap: Map<String, Rect>, box: Rect): AnchorMove? {
         if (nowMap.isEmpty() || trackAnchors.isEmpty()) return null
         val moved = ArrayList<Pair<Int, Int>>()
@@ -518,6 +546,7 @@ class TranslateService : AccessibilityService() {
                 fixedKeys.add(k)
             }
         }
+        anchorInfo = "같음=$matched 움직임=${moved.size}"
         // 여러 글자가 모두 제자리면 '안 움직임'. null을 주면 이미 옮긴 거리를 이동량으로 또 옮김
         if (moved.isEmpty()) return if (matched >= 3) AnchorMove(0 to 0, box, fixedKeys) else null
         val delta = medianMove(moved)
@@ -569,7 +598,10 @@ class TranslateService : AccessibilityService() {
         val texts = collectNodes(root).map { it.text }.toSet()
         if (texts.isEmpty() && shownTexts.isEmpty()) return
         val same = texts.count { it in shownTexts }
-        if (same < maxOf(texts.size, shownTexts.size) / 2) schedule()
+        if (same < maxOf(texts.size, shownTexts.size) / 2) {
+            log("페이지바뀜 판정 $same/${texts.size}/${shownTexts.size}")
+            schedule()
+        }
     }
 
     private fun imePackage() =
@@ -591,9 +623,20 @@ class TranslateService : AccessibilityService() {
             .sortedByDescending { it.layer }
             .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in TARGETS } }
 
+    /** 맨 위 앱 창이 타오바오·징동인지. */
+    private fun targetInFront() = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        .maxByOrNull { it.layer }?.root?.packageName?.toString() in TARGETS
+
     /** keep: 지금 상자를 둔 채 새 번역으로 바꿔 끼움(스크롤 뒤). */
     private fun translateScreen(manual: Boolean, keep: Boolean = false) {
         job?.cancel()
+        if (!targetInFront()) {
+            log("번역 안 함: 대상 앱이 앞에 없음")
+            overlay.show(emptyList())
+            button.text = "한"
+            return
+        }
+        log("번역 시작 keep=$keep")
         if (!keep) overlay.show(emptyList())
         resetScrollState()
         updateImeMask()
@@ -663,6 +706,8 @@ class TranslateService : AccessibilityService() {
         src.forEachIndexed { i, s ->
             if (translated[i].trim() != s.text.trim()) out.add(OverlayView.Item(s.rect, translated[i], bgs[i], s.anchor?.let { s.text }, s.anchor))
         }
+        if (!targetInFront()) { overlay.show(emptyList()); return }
+        log("상자 ${out.size} 표시")
         overlay.show(out.toList())
     }
 
