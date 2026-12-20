@@ -102,6 +102,9 @@ class TranslateService : AccessibilityService() {
     private var lastCheck = 0L
     private var lastContentFollow = 0L
     private var lastAnchorMove = 0L
+    private var lastDeltaScroll = 0L // 이동량이 든 스크롤 이벤트를 마지막으로 받은 때
+    private var contentDx = 0 // 그 이벤트 전에 글자 위치로 먼저 옮긴 거리(두 번 옮기지 않게 뺌)
+    private var contentDy = 0
     // 스크롤되는 목록 칸. 이 안의 상자만 옮김(위 검색줄·아래 탭은 고정)
     private var listBox: Rect? = null
     private var lastScrollKey: String? = null
@@ -416,7 +419,7 @@ class TranslateService : AccessibilityService() {
         if (src != null) {
             val r = Rect().also { src.getBoundsInScreen(it) }
             // 너비는 보지 않음: 검색창 추천어처럼 넓고 낮은 칸이 혼자 넘어가며 번역을 계속 취소했음
-            if (!r.isEmpty) return r.height() >= screenH * 0.25f
+            if (!r.isEmpty) return r.height() >= screenH * 0.4f
         }
         // source가 비어 있어도 실제 이동량이 오면 큰 스크롤로 처리
         val hasDelta = (e.scrollDeltaX != -1 && e.scrollDeltaX != 0) || (e.scrollDeltaY != -1 && e.scrollDeltaY != 0)
@@ -475,23 +478,24 @@ class TranslateService : AccessibilityService() {
             lastScrollY = curY
         }
 
-        // 방금 글자 위치로 옮겼다면 이벤트의 이동량은 같은 움직임이라 다시 쓰지 않음
-        val justMoved = SystemClock.uptimeMillis() - lastAnchorMove < 200
+        // 이벤트의 이동량이 가장 정확함. 타오바오는 스크롤 중에 글자 위치를 옛 값으로 주기도 함
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAnchorMove > 300) { contentDx = 0; contentDy = 0 }
         val d = when {
+            deltaMove != null -> (deltaMove.first - contentDx) to (deltaMove.second - contentDy)
             moveResult != null -> moveResult.delta
-            justMoved -> 0 to 0
-            deltaMove != null -> deltaMove
             absMove != null -> absMove
             else -> null
         }
         val moveBox = box
+        if (deltaMove != null) { lastDeltaScroll = now; contentDx = 0; contentDy = 0 }
 
-        if (moveResult != null) followByText++ else if (d != null) followByDelta++ else followNone++
+        if (deltaMove != null) followByDelta++ else if (d != null) followByText++ else followNone++
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
         lastStatus = runInfo + trackInfo
 
         if (d != null) {
-            if (nowMap.isNotEmpty()) updateTrackAnchors(nowMap)
+            if (deltaMove == null && nowMap.isNotEmpty()) updateTrackAnchors(nowMap)
             else shiftTrackAnchors(moveBox, d.first, d.second)
         }
         log("따라감 $d $anchorInfo 상자=${items.size}")
@@ -505,6 +509,7 @@ class TranslateService : AccessibilityService() {
         val items = overlay.shown
         if (items.isEmpty() || job?.isActive == true) return false
         val now = SystemClock.uptimeMillis()
+        if (now - lastDeltaScroll < 500) return true // 이동량 이벤트가 오는 중이면 그쪽만 씀
         if (now - lastContentFollow < 33) return false
         lastContentFollow = now
 
@@ -522,6 +527,9 @@ class TranslateService : AccessibilityService() {
         trackInfo = "\n스크롤: 글자 기준 $followByText · 이동량 기준 $followByDelta · 기준 없음 $followNone"
         lastStatus = runInfo + trackInfo
         updateTrackAnchors(nowMap)
+        if (now - lastAnchorMove > 300) { contentDx = 0; contentDy = 0 }
+        contentDx += dx
+        contentDy += dy
         lastAnchorMove = now
         applyScrollShift(items, area, dx to dy, moveResult.fixedKeys)
         handler.removeCallbacks(rerun)
