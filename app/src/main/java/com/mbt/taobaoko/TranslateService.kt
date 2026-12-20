@@ -490,6 +490,7 @@ class TranslateService : AccessibilityService() {
                     if (overlay.shown.isNotEmpty()) { overlay.visibility = View.INVISIBLE; delay(80) }
                     screenshotWithRetry()
                 } finally { overlay.visibility = View.VISIBLE }
+                val tShot = SystemClock.uptimeMillis()
                 val excluded = excludedRects()
                 val statusBar = wm.currentWindowMetrics.windowInsets
                     .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
@@ -506,6 +507,7 @@ class TranslateService : AccessibilityService() {
                     val maxH = 48 * resources.displayMetrics.density
                     showKnown(nodes.filter { it.rect.height() <= maxH }, bmp)
                 }
+                val tNodes = SystemClock.uptimeMillis()
                 val (ocr, srcs, bgs) = try {
                     val ocr = bmp?.let { ocrLines(it) }.orEmpty()
                         .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
@@ -514,7 +516,10 @@ class TranslateService : AccessibilityService() {
                 } finally {
                     bmp?.recycle()
                 }
+                val tOcr = SystemClock.uptimeMillis()
+                val newTexts = srcs.count { Zh2Ko.peek(it.text) == null }
                 val items = addTranslated(srcs, bgs)
+                log("단계 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes} · 번역 ${SystemClock.uptimeMillis() - tOcr}ms (새 글 $newTexts/${srcs.size})")
                 log("번역 끝 ${SystemClock.uptimeMillis() - started}ms")
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
                 status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}(${Zh2Ko.lastEngines})$capture",
