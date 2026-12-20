@@ -7,10 +7,9 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -171,7 +170,10 @@ object Zh2Ko {
     }
 
     /** 여러 문장을 한 번에 번역(사전·규칙·캐시 → 온라인 배치 → 오프라인 폴백). 영어는 그대로 둠. */
-    suspend fun translateBatch(texts: List<String>): List<String> {
+    suspend fun translateBatch(
+        texts: List<String>,
+        onPart: (List<String?>) -> Unit = {}, // 묶음이 끝날 때마다 지금까지의 결과(아직 없으면 null)
+    ): List<String> {
         val results = arrayOfNulls<String>(texts.size)
         // 문장마다 [그대로 둘 조각, 번역할 조각, ...] 으로 나눔 (홀수 번째가 번역 대상)
         val plans = HashMap<Int, List<String>>()
@@ -190,6 +192,15 @@ object Zh2Ko {
         for (p in pieces) fixed(p)?.let { done[p] = it }
         val pending = pieces.filter { it !in done }
         val online = HashSet<String>()
+        fun join(i: Int): String {
+            val out = plans.getValue(i).mapIndexed { k, p -> if (k % 2 == 1) done[p] ?: p else p }.joinToString("")
+            return if (texts[i].any { it in "元¥￥" }) yen.replace(out) { it.groupValues[1] + "위안" } else out
+        }
+        fun emit() = onPart(texts.indices.map { i ->
+            results[i] ?: plans[i]?.let { p ->
+                if (p.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done }) join(i) else null
+            }
+        })
         var byGemini = 0
         var geminiTried = false
         if (useOnline && geminiKey.isNotEmpty()) {
@@ -199,10 +210,16 @@ object Zh2Ko {
             val ask = pending.filter { it !in done }
             if (ask.isNotEmpty() && System.currentTimeMillis() >= geminiPausedUntil) {
                 geminiTried = true
-                for (chunk in ask.chunked(60)) geminiTranslate(chunk, geminiKey)?.forEachIndexed { k, v ->
-                    done[chunk[k]] = v.trim()
-                    online.add(chunk[k])
-                    byGemini++
+                emit() // 저장해 둔 조각으로 완성되는 글
+                for (chunk in ask.chunked(20)) {
+                    // 실패하면 남은 묶음은 Google 번역으로 넘김
+                    val out = geminiTranslate(chunk, geminiKey) ?: break
+                    out.forEachIndexed { k, v ->
+                        done[chunk[k]] = v.trim()
+                        online.add(chunk[k])
+                        byGemini++
+                    }
+                    emit()
                 }
             }
         }
@@ -210,13 +227,17 @@ object Zh2Ko {
         val backup = HashSet<String>()
         if (useOnline) coroutineScope {
             val chunks = pending.filter { it !in done }.chunked(15)
-            chunks.map { c -> async { onlineTranslateBatch(c, "zh-CN", "ko") } }.awaitAll()
-                .forEachIndexed { n, out ->
-                    out?.forEachIndexed { k, v ->
-                        done[chunks[n][k]] = v.trim()
-                        if (geminiTried) backup.add(chunks[n][k]) else online.add(chunks[n][k])
+            chunks.forEach { c ->
+                launch { // 먼저 도착한 묶음부터 반영
+                    onlineTranslateBatch(c, "zh-CN", "ko")?.let { out ->
+                        out.forEachIndexed { k, v ->
+                            done[c[k]] = v.trim()
+                            if (geminiTried) backup.add(c[k]) else online.add(c[k])
+                        }
+                        emit()
                     }
                 }
+            }
         }
         var offline = 0
         val rest = pending.filter { it !in done }
@@ -229,8 +250,7 @@ object Zh2Ko {
 
         for ((i, plan) in plans) {
             val src = texts[i].trim()
-            var out = plan.mapIndexed { k, p -> if (k % 2 == 1) done[p] ?: p else p }.joinToString("")
-            if (src.any { it in "元¥￥" }) out = yen.replace(out) { it.groupValues[1] + "위안" }
+            val out = join(i)
             results[i] = out
             // 온라인이 잠깐 실패해 나온 오프라인 결과는 저장하지 않음(다음에 다시 온라인으로)
             val good = plan.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done && (!useOnline || it in online || fixed(it) != null) }

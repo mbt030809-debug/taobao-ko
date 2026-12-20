@@ -559,13 +559,20 @@ class TranslateService : AccessibilityService() {
             if (t == null || t.trim() == src[i].text.trim()) null else OverlayView.Item(src[i].rect, t)
         }
         val known = items(src.map { Zh2Ko.peek(it.text) })
-        if (known.size > overlay.shown.size && targetInFront()) overlay.show(known)
-        val translated = Zh2Ko.translateBatch(src.map { it.text })
+        val rects = src.map { it.rect }
+        if (known.size > overlay.shown.size && targetInFront()) overlay.show(known, rects)
+        val translated = Zh2Ko.translateBatch(src.map { it.text }) { part ->
+            val ready = items(part)
+            if (ready.size > overlay.shown.size && targetInFront()) {
+                log("중간 ${ready.size} 표시")
+                overlay.show(ready, rects)
+            }
+        }
         kotlin.coroutines.coroutineContext.ensureActive()
         val out = items(translated)
         if (!targetInFront()) { overlay.show(emptyList()); return out }
         log("상자 ${out.size} 표시")
-        overlay.show(out)
+        overlay.show(out, rects)
         return out
     }
 

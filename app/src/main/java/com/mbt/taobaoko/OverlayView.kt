@@ -33,12 +33,12 @@ class OverlayView(ctx: Context) : View(ctx) {
         }
     }
 
-    fun show(list: List<Item>) {
+    fun show(list: List<Item>, sources: List<Rect> = list.map { it.rect }) {
         items = list
         room = IntArray(list.size) { i ->
             val r = list[i].rect
-            list.filter { it.rect.top >= r.bottom - r.height() / 4 && it.rect.top > r.top && it.rect.left < r.right && it.rect.right > r.left }
-                .minOfOrNull { max(0, it.rect.top - r.bottom) } ?: Int.MAX_VALUE
+            sources.filter { it.top >= r.bottom - r.height() / 4 && it.top > r.top && it.left < r.right && it.right > r.left }
+                .minOfOrNull { max(0, it.top - r.bottom) } ?: Int.MAX_VALUE
         }
         invalidate()
     }
