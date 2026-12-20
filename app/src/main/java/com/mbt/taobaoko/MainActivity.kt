@@ -74,6 +74,14 @@ class MainActivity : Activity() {
             setOnClickListener { saveKey(keyBox.text.toString().trim()) }
         }
         keyResult = TextView(this)
+        val sysResult = TextView(this).apply { setTextIsSelectable(true) }
+        val sysCheck = Button(this).apply {
+            text = "시스템 번역 점검"
+            setOnClickListener {
+                sysResult.text = "점검 중…"
+                scope.launch { sysResult.text = SystemTranslateCheck.run(this@MainActivity) }
+            }
+        }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
@@ -85,6 +93,8 @@ class MainActivity : Activity() {
             addView(keyBox)
             addView(keySave)
             addView(keyResult)
+            addView(sysCheck)
+            addView(sysResult)
             addView(guide)
         }
         // 안드로이드 15는 화면이 상태바·제목줄 밑까지 그려져 위쪽 버튼이 가려짐 → 그만큼 띄움

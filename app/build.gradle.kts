@@ -11,8 +11,8 @@ android {
         applicationId = "com.mbt.taobaoko"
         minSdk = 30 // 접근성 화면 캡처(takeScreenshot)
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.16"
+        versionCode = 23
+        versionName = "1.17"
         ndk { abiFilters += "arm64-v8a" } // 갤럭시(arm64)용만 넣어 APK 크기 줄임
     }
 
