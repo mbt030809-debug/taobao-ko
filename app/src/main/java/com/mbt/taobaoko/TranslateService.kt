@@ -39,6 +39,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -343,6 +344,9 @@ class TranslateService : AccessibilityService() {
         return focusedEditable ?: koreanEditable ?: anyEditable
     }
 
+    @Volatile private var lastMoveAt = 0L // 마지막 터치·스크롤 시각: 움직이는 중엔 무거운 확인을 안 함
+    private var lastImeAt = 0L
+
     private fun clear() {
         handler.removeCallbacks(rerun)
         job?.cancel()
@@ -353,6 +357,7 @@ class TranslateService : AccessibilityService() {
 
     /** 터치·스크롤: 상자를 바로 지우고, 조용해지면 다시 번역. 움직이는 동안은 계속 미뤄짐. */
     private fun screenMoving() {
+        lastMoveAt = SystemClock.uptimeMillis()
         if (overlay.shown.isNotEmpty()) log("움직임: 지움 ${overlay.shown.size}")
         clear()
         handler.postDelayed(rerun, SETTLE_MS)
@@ -387,7 +392,13 @@ class TranslateService : AccessibilityService() {
                 if (!(e.scrollDeltaX == 0 && e.scrollDeltaY == 0) && isBigScroll(e)) screenMoving()
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
-                updateImeMask()
+                val now = SystemClock.uptimeMillis()
+                // 스크롤 중엔 이 소식이 쏟아져 주 처리 줄을 막고 터치 처리가 밀림 → 건너뜀
+                if (now - lastMoveAt < 700) return
+                if (now - lastImeAt > 200) {
+                    lastImeAt = now
+                    updateImeMask()
+                }
                 checkPageChanged()
             }
         }
@@ -412,16 +423,21 @@ class TranslateService : AccessibilityService() {
         if (now - lastCheck < 1200) return
         lastCheck = now
         val root = targetRoot() ?: return
-        val texts = collectNodes(root).map { it.text }.toSet()
-        if (texts.isEmpty() && shownTexts.isEmpty()) return
-        val same = texts.count { it in shownTexts }
-        if (same < maxOf(texts.size, shownTexts.size) / 2) {
-            log("페이지바뀜 판정 $same/${texts.size}/${shownTexts.size}")
-            schedule()
-        } else if (shownTexts.size - same >= 4) {
-            // 팝업 닫기처럼 번역해 둔 글 여러 개가 사라짐: 상자를 둔 채 다시 번역해 바꿔 끼움
-            log("글 사라짐 ${shownTexts.size - same}/${shownTexts.size}")
-            handler.postDelayed(rerun, 700)
+        // 화면 글자 훑기는 오래 걸려 따로 함(주 처리 줄을 막으면 터치 처리가 늦어짐)
+        val moveAt = lastMoveAt
+        scope.launch {
+            val texts = withContext(Dispatchers.Default) { collectNodes(root).map { it.text }.toSet() }
+            if (moveAt != lastMoveAt || !on || job?.isActive == true || handler.hasCallbacks(rerun)) return@launch // 그 사이 움직임
+            if (texts.isEmpty() && shownTexts.isEmpty()) return@launch
+            val same = texts.count { it in shownTexts }
+            if (same < maxOf(texts.size, shownTexts.size) / 2) {
+                log("페이지바뀜 판정 $same/${texts.size}/${shownTexts.size}")
+                schedule()
+            } else if (shownTexts.size - same >= 4) {
+                // 팝업 닫기처럼 번역해 둔 글 여러 개가 사라짐: 상자를 둔 채 다시 번역해 바꿔 끼움
+                log("글 사라짐 ${shownTexts.size - same}/${shownTexts.size}")
+                handler.postDelayed(rerun, 700)
+            }
         }
     }
 
@@ -499,7 +515,7 @@ class TranslateService : AccessibilityService() {
                     .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
                 overlay.setExcludeRects(excluded)
                 val root = targetRoot()
-                val nodes = root?.let { collectNodes(it) }.orEmpty()
+                val nodes = root?.let { r -> withContext(Dispatchers.Default) { collectNodes(r) } }.orEmpty()
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                 shownTexts = nodes.map { it.text }.toSet()
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
