@@ -29,6 +29,7 @@ import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -346,6 +347,9 @@ class TranslateService : AccessibilityService() {
 
     @Volatile private var lastMoveAt = 0L // 마지막 터치·스크롤 시각: 움직이는 중엔 무거운 확인을 안 함
     private var lastImeAt = 0L
+    @Volatile private var runMoveAt = 0L // 이번 번역을 시작할 때의 lastMoveAt
+    /** 번역을 시작한 뒤 움직임이 있었으면 true: 낡은 결과라 화면에 띄우지 않고 버림(rerun 이 새로 번역함). */
+    private fun staleResult(): Boolean = lastMoveAt != runMoveAt
 
     private fun clear() {
         handler.removeCallbacks(rerun)
@@ -409,7 +413,12 @@ class TranslateService : AccessibilityService() {
         if (src != null) {
             val r = Rect().also { src.getBoundsInScreen(it) }
             // 너비는 보지 않음: 검색창 추천어처럼 넓고 낮은 칸이 혼자 넘어가며 번역을 계속 취소했음
-            if (!r.isEmpty) return r.height() >= screenH * 0.4f
+            if (!r.isEmpty) {
+                if (r.height() >= screenH * 0.4f) return true
+                // 작은 목록도 지금 떠 있는 번역(원문 아래 두 줄까지)과 겹치면 움직인 것으로 봄. 안 겹치면 무시
+                val pad = (28 * resources.displayMetrics.density).toInt()
+                return overlay.shown.any { Rect(it.rect.left, it.rect.top, it.rect.right, it.rect.bottom + pad).intersect(r) }
+            }
         }
         // source가 비어 있어도 실제 이동량이 오면 큰 스크롤로 처리
         val hasDelta = (e.scrollDeltaX != -1 && e.scrollDeltaX != 0) || (e.scrollDeltaY != -1 && e.scrollDeltaY != 0)
@@ -426,6 +435,7 @@ class TranslateService : AccessibilityService() {
         // 화면 글자 훑기는 오래 걸려 따로 함(주 처리 줄을 막으면 터치 처리가 늦어짐)
         val moveAt = lastMoveAt
         scope.launch {
+          try {
             val texts = withContext(Dispatchers.Default) { collectNodes(root).map { it.text }.toSet() }
             if (moveAt != lastMoveAt || !on || job?.isActive == true || handler.hasCallbacks(rerun)) return@launch // 그 사이 움직임
             if (texts.isEmpty() && shownTexts.isEmpty()) return@launch
@@ -438,6 +448,12 @@ class TranslateService : AccessibilityService() {
                 log("글 사라짐 ${shownTexts.size - same}/${shownTexts.size}")
                 handler.postDelayed(rerun, 700)
             }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            // 예외 하나로 접근성 서비스가 끝나지 않게 함
+            log("페이지확인 오류 ${e.javaClass.simpleName}: ${e.message}")
+          }
         }
     }
 
@@ -478,6 +494,7 @@ class TranslateService : AccessibilityService() {
     /** 지금 상자가 있으면 둔 채 새 번역으로 바꿔 끼움. */
     private fun translateScreen(manual: Boolean) {
         job?.cancel()
+        runMoveAt = lastMoveAt
         if (!targetInFront()) {
             log("번역 안 함: 대상 앱이 앞에 없음")
             overlay.show(emptyList())
@@ -560,7 +577,7 @@ class TranslateService : AccessibilityService() {
             val t = Zh2Ko.peek(s.text) ?: return@mapNotNull null
             OverlayView.Item(s.rect, t)
         }
-        if (items.isEmpty() || !targetInFront()) return
+        if (items.isEmpty() || !targetInFront() || staleResult()) return
         log("먼저 ${items.size} 표시")
         overlay.show(items)
     }
@@ -577,16 +594,17 @@ class TranslateService : AccessibilityService() {
         }
         val known = items(src.map { Zh2Ko.peek(it.text) })
         val rects = src.map { it.rect }
-        if (known.size > overlay.shown.size && targetInFront()) overlay.show(known, rects)
+        if (known.size > overlay.shown.size && targetInFront() && !staleResult()) overlay.show(known, rects)
         val translated = Zh2Ko.translateBatch(src.map { it.text }) { part ->
             val ready = items(part)
-            if (ready.size >= overlay.shown.size && ready != overlay.shown && targetInFront()) {
+            if (ready.size >= overlay.shown.size && ready != overlay.shown && targetInFront() && !staleResult()) {
                 log("중간 ${ready.size} 표시")
                 overlay.show(ready, rects)
             }
         }
         kotlin.coroutines.coroutineContext.ensureActive()
         val out = items(translated)
+        if (staleResult()) { log("낡은 번역 버림"); return emptyList() }
         if (!targetInFront()) { overlay.show(emptyList()); return out }
         log("상자 ${out.size} 표시")
         overlay.show(out, rects)

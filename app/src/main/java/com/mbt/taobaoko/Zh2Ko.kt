@@ -29,6 +29,8 @@ import java.util.concurrent.Executors
  */
 object Zh2Ko {
     private const val MAX_SAVED = 5000
+    private const val FILE_VERSION = 2 // 저장 형식이 바뀌면 올림. 다른 버전의 파일은 버림
+    private const val SAVE_TTL_MS = 30L * 24 * 60 * 60 * 1000 // 30일. 쇼핑 문구·상품명은 한 달 안에 다시 볼 일이 많고, 번역 품질이 개선되면 옛 번역이 한 달 안에 사라지게 함
     @Volatile var useOnline = true
     @Volatile var geminiKey = "" // 앱 첫 화면에서 넣음. 비어 있으면 Gemini 를 쓰지 않음
     @Volatile var geminiPausedUntil = 0L // 한도 초과·키 오류 뒤 잠시 안 부름
@@ -40,6 +42,7 @@ object Zh2Ko {
     }
 
     private var file: File? = null
+    private val savedAt = HashMap<String, Long>() // 항목별 저장 시각(키: "g|글"=gemini, "a|글"=all). 없으면 저장할 때 지금으로 기록
     private var keyHash = "".hashCode() // 저장된 번역을 만들 때 쓴 키
     private val saver = Executors.newSingleThreadScheduledExecutor()
     private val saveQueued = AtomicBoolean()
@@ -53,15 +56,23 @@ object Zh2Ko {
         if (!f.exists()) return
         try {
             val json = JSONObject(f.readText())
+            if (json.optInt("v", 0) != FILE_VERSION) { f.delete(); return } // 버전 없는 옛 파일·다른 버전은 버림(번역은 다시 만들면 됨)
             keyHash = json.getInt("key")
-            fun read(name: String, into: MutableMap<String, String>) {
+            val now = System.currentTimeMillis()
+            fun read(name: String, tag: String, into: MutableMap<String, String>) {
                 val list = json.getJSONArray(name)
                 synchronized(into) {
-                    for (i in 0 until list.length()) list.getJSONArray(i).let { into[it.getString(0)] = it.getString(1) }
+                    for (i in 0 until list.length()) list.getJSONArray(i).let {
+                        val t = it.getLong(2)
+                        if (now - t in 0..SAVE_TTL_MS) { // 만료·미래 시각 항목은 버림
+                            into[it.getString(0)] = it.getString(1)
+                            synchronized(savedAt) { savedAt[tag + it.getString(0)] = t }
+                        }
+                    }
                 }
             }
-            read("gemini", geminiCache)
-            read("all", cache)
+            read("gemini", "g|", geminiCache)
+            read("all", "a|", cache)
         } catch (e: Exception) {
             f.delete() // 깨진 파일은 버림
         }
@@ -95,10 +106,20 @@ object Zh2Ko {
         saveQueued.set(false)
         val f = file ?: return
         try {
-            fun dump(map: Map<String, String>) = synchronized(map) {
-                JSONArray().also { list -> map.entries.forEach { list.put(JSONArray().put(it.key).put(it.value)) } }
+            val now = System.currentTimeMillis()
+            val fresh = HashMap<String, Long>()
+            fun dump(map: Map<String, String>, tag: String) = synchronized(map) {
+                JSONArray().also { list ->
+                    map.entries.forEach {
+                        val t = synchronized(savedAt) { savedAt[tag + it.key] } ?: now
+                        fresh[tag + it.key] = t
+                        if (now - t <= SAVE_TTL_MS) list.put(JSONArray().put(it.key).put(it.value).put(t))
+                    }
+                }
             }
-            val json = JSONObject().put("key", keyHash).put("gemini", dump(geminiCache)).put("all", dump(cache))
+            val json = JSONObject().put("v", FILE_VERSION).put("key", keyHash)
+                .put("gemini", dump(geminiCache, "g|")).put("all", dump(cache, "a|"))
+            synchronized(savedAt) { savedAt.clear(); savedAt.putAll(fresh) } // 밀려난 항목의 시각은 버림
             val tmp = File(f.path + ".tmp")
             tmp.writeText(json.toString())
             tmp.renameTo(f)
@@ -257,7 +278,8 @@ object Zh2Ko {
         "修身" to "슬림핏",
         "爆款" to "히트 상품",
         "清仓" to "재고 정리",
-        "拼单" to "공동구매"
+        "拼单" to "공동구매",
+        "超长续航" to "초장시간 배터리"
     )
 
     // 숫자가 끼는 쇼핑 문구: 기계 번역이 자주 틀려 규칙으로 옮김
@@ -355,16 +377,15 @@ object Zh2Ko {
                 }
             }
             // 2단계: 동시에 Gemini 를 불러 초벌을 덮음. 실패하면 초벌을 그대로 씀
-            if (useGemini) launch {
-                for (chunk in ask.chunked(60)) {
-                    val out = geminiTranslate(chunk, geminiKey) ?: break
-                    out.forEachIndexed { k, v ->
-                        done[chunk[k]] = v.trim()
-                        online.add(chunk[k])
-                        byGemini++
-                    }
-                    emit()
+            // 묶음마다 따로 불러 함께 기다림(차례로 부르면 묶음 수만큼 느려짐)
+            if (useGemini) for (chunk in ask.chunked(60)) launch {
+                val out = geminiTranslate(chunk, geminiKey) ?: return@launch
+                out.forEachIndexed { k, v ->
+                    done[chunk[k]] = v.trim()
+                    online.add(chunk[k])
+                    byGemini++
                 }
+                emit()
             }
         }
         // Gemini 를 불렀는데 실패해 남은 초벌은 저장하지 않음(다음에 다시 Gemini 로)
@@ -376,8 +397,15 @@ object Zh2Ko {
         var offline = 0
         val rest = pending.filter { it !in done }
         if (rest.isNotEmpty() && isReady()) for (p in rest) {
-            done[p] = translator.translate(p).await().trim()
-            offline++
+            // 한 건이 실패해도 이미 받은 Google·Gemini 결과를 버리지 않음(실패한 글은 원문 그대로, 저장 안 함)
+            try {
+                done[p] = translator.translate(p).await().trim()
+                offline++
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 건너뜀
+            }
         }
         lastEngines = "Gemini $byGemini · 온라인 ${online.size - byGemini + backup.size} · 오프라인 $offline" +
             (if (geminiError.isEmpty()) "" else " ($geminiError)")
@@ -386,8 +414,8 @@ object Zh2Ko {
             val src = texts[i].trim()
             val out = join(i)
             results[i] = out
-            // 온라인이 잠깐 실패해 나온 오프라인 결과는 저장하지 않음(다음에 다시 온라인으로)
-            val good = plan.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done && (!useOnline || it in online || fixed(it) != null) }
+            // 오프라인(기기 안) 번역 결과는 저장하지 않음. 온라인 결과와 사전·규칙 결과만 저장
+            val good = plan.filterIndexed { k, _ -> k % 2 == 1 }.all { it in done && (it in online || fixed(it) != null) }
             if (good) {
                 synchronized(cache) { cache[src] = out }
                 scheduleSave()
@@ -491,7 +519,7 @@ object Ko2En {
 }
 
 /** Google 무료 번역 엔드포인트 배치 호출(실패·타임아웃 시 null 반환 → ML Kit 폴백). */
-private suspend fun onlineTranslateBatch(lines: List<String>, sl: String, tl: String): List<String>? =
+private suspend fun onlineTranslateBatch(lines: List<String>, sl: String, tl: String, depth: Int = 0): List<String>? =
     withContext(Dispatchers.IO) {
         runCatching {
             val joined = lines.joinToString("\n")
@@ -515,7 +543,14 @@ private suspend fun onlineTranslateBatch(lines: List<String>, sl: String, tl: St
                     sb.append(segs.getJSONArray(i).optString(0, ""))
                 }
                 val outLines = sb.toString().split("\n")
-                if (outLines.size == lines.size) outLines else null
+                if (outLines.size == lines.size) outLines
+                else if (lines.size > 1 && depth < 2) {
+                    // 줄 수가 달라지면 반으로 나눠 다시 부름(묶음 전체를 버리지 않음)
+                    val mid = lines.size / 2
+                    val a = onlineTranslateBatch(lines.subList(0, mid), sl, tl, depth + 1)
+                    val b = onlineTranslateBatch(lines.subList(mid, lines.size), sl, tl, depth + 1)
+                    if (a != null && b != null) a + b else null
+                } else null
             } finally {
                 conn.disconnect()
             }
