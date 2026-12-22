@@ -7,7 +7,11 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.launch
@@ -103,6 +107,7 @@ object Zh2Ko {
         geminiKey = key.trim()
         geminiPausedUntil = 0L
         geminiError = ""
+        synchronized(geminiFailedAt) { geminiFailedAt.clear() } // 새 키로는 실패했던 조각도 다시 시도
         if (geminiKey.hashCode() == keyHash) return
         keyHash = geminiKey.hashCode()
         synchronized(cache) { cache.clear() }
@@ -114,6 +119,8 @@ object Zh2Ko {
     fun forget(text: String) {
         synchronized(cache) { cache.remove(text) }
         synchronized(geminiCache) { split(text).forEach { geminiCache.remove(it) } }
+        synchronized(draftCache) { split(text).forEach { draftCache.remove(it) } }
+        synchronized(geminiFailedAt) { split(text).forEach { geminiFailedAt.remove(it) } }
     }
 
     /** 잠시 모았다가 한 번에 저장. */
@@ -343,6 +350,51 @@ object Zh2Ko {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > MAX_SAVED
     }
 
+    // Google 초벌 조각(메모리에만 둠). Gemini 키가 있으면 초벌은 cache 에 저장하지 않으므로,
+    // 이것이 없으면 화면이 바뀔 때마다 같은 글을 Google 에 다시 보냈음
+    private val draftCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > MAX_SAVED
+    }
+
+    // Gemini 가 실패한 조각과 그 시각. 잠시 다시 보내지 않음(같은 실패에 토큰을 거듭 쓰지 않게)
+    private const val GEMINI_RETRY_MS = 5L * 60 * 1000
+    private val geminiFailedAt = HashMap<String, Long>()
+
+    // 온라인 요청은 화면 번역 작업과 따로 돈다. 화면이 움직여 번역이 취소돼도 요청은 끝까지 가서 결과를 남김
+    private val netScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 요청 하나: 함께 보낸 조각들과 그 결과(실패면 null). */
+    private class Ask(val pieces: List<String>, val result: Deferred<List<String>?>)
+
+    // 지금 요청 중인 조각 → 그 요청. 다음 번역은 같은 조각을 다시 보내지 않고 이 요청을 기다림
+    private val googleInflight = HashMap<String, Ask>()
+    private val geminiInflight = HashMap<String, Ask>()
+
+    /**
+     * 조각들을 size 개씩 묶어 요청. 이미 요청 중인 조각은 새로 보내지 않고 그 요청을 돌려줌.
+     * 돌려준 요청에는 이번에 묻지 않은 조각이 섞일 수 있음(부른 쪽이 걸러 씀).
+     */
+    private fun request(
+        pieces: List<String>,
+        size: Int,
+        inflight: HashMap<String, Ask>,
+        call: suspend (List<String>) -> List<String>?,
+    ): List<Ask> = synchronized(inflight) {
+        val asks = LinkedHashSet<Ask>()
+        val fresh = ArrayList<String>()
+        for (p in pieces) inflight[p]?.let { asks.add(it) } ?: fresh.add(p)
+        for (c in fresh.chunked(size)) {
+            // 요청 하나가 예외로 끝나도 기다리던 화면 번역 전체가 실패하지 않게 null 로 바꿈
+            val ask = Ask(c, netScope.async { try { call(c) } catch (e: Exception) { null } })
+            c.forEach { inflight[it] = ask }
+            ask.result.invokeOnCompletion {
+                synchronized(inflight) { c.forEach { p -> if (inflight[p] === ask) inflight.remove(p) } }
+            }
+            asks.add(ask)
+        }
+        asks.toList()
+    }
+
     /** 중국어·한국어 모델이 폰에 받아져 있는지. */
     suspend fun isReady(): Boolean {
         if (ready) return true
@@ -398,31 +450,56 @@ object Zh2Ko {
             for (p in pending) geminiCache[p]?.let { done[p] = it; online.add(p); byGemini++ } // 저장된 Gemini 결과는 Gemini 로 셈
         }
         val ask = pending.filter { it !in done }
-        val useGemini = useOnline && geminiKey.isNotEmpty() && ask.isNotEmpty() &&
-            System.currentTimeMillis() >= geminiPausedUntil
+        val askSet = ask.toHashSet()
+        // 전에 받은 Google 초벌은 다시 묻지 않음
+        if (useOnline) synchronized(draftCache) { for (p in ask) draftCache[p]?.let { draft[p] = it } }
+        val now = System.currentTimeMillis()
+        val geminiAsk = if (useOnline && geminiKey.isNotEmpty() && now >= geminiPausedUntil) {
+            synchronized(geminiFailedAt) { ask.filter { p -> geminiFailedAt[p]?.let { now - it >= GEMINI_RETRY_MS } ?: true } }
+        } else emptyList()
         emit() // 저장해 둔 조각으로 완성되는 글
+        var sentGoogle = 0
+        var sentGemini = 0
         if (useOnline) coroutineScope {
-            // 1단계: Google 초벌. 먼저 도착한 묶음부터 띄움
-            ask.chunked(15).forEach { c ->
-                launch {
-                    onlineTranslateBatch(c, "zh-CN", "ko")?.let { out ->
-                        out.forEachIndexed { k, v -> draft[c[k]] = v.trim() }
-                        emit()
-                    }
+            // 1단계: Google 초벌(초벌이 없는 조각만). 먼저 도착한 묶음부터 띄움
+            val needDraft = ask.filter { it !in draft }
+            val googleAsks = request(needDraft, 15, googleInflight) { c ->
+                onlineTranslateBatch(c, "zh-CN", "ko")?.map { it.trim() }?.also { out ->
+                    synchronized(draftCache) { c.forEachIndexed { k, p -> draftCache[p] = out[k] } }
                 }
+            }
+            sentGoogle = googleAsks.sumOf { a -> a.pieces.count { it in askSet } }
+            for (a in googleAsks) launch {
+                val out = a.result.await() ?: return@launch
+                a.pieces.forEachIndexed { k, p -> if (p in askSet) draft[p] = out[k] }
+                emit()
             }
             // 2단계: 동시에 Gemini 를 불러 초벌을 덮음. 실패하면 초벌을 그대로 씀
             // 묶음마다 따로 불러 함께 기다림(차례로 부르면 묶음 수만큼 느려짐)
-            if (useGemini) for (chunk in ask.chunked(60)) launch {
-                val out = geminiTranslate(chunk, geminiKey) ?: return@launch
-                out.forEachIndexed { k, v ->
-                    done[chunk[k]] = v.trim()
-                    online.add(chunk[k])
-                    byGemini++
+            val key = geminiKey
+            val geminiAsks = request(geminiAsk, 60, geminiInflight) { c ->
+                geminiTranslate(c, key).also { out ->
+                    synchronized(geminiFailedAt) {
+                        if (out == null) c.forEach { geminiFailedAt[it] = System.currentTimeMillis() }
+                        else c.forEach { geminiFailedAt.remove(it) }
+                        if (geminiFailedAt.size > MAX_SAVED) geminiFailedAt.clear()
+                    }
+                }
+            }
+            sentGemini = geminiAsks.sumOf { a -> a.pieces.count { it in askSet } }
+            for (a in geminiAsks) launch {
+                val out = a.result.await() ?: return@launch
+                a.pieces.forEachIndexed { k, p ->
+                    if (p in askSet && p !in done) {
+                        done[p] = out[k].trim()
+                        online.add(p)
+                        byGemini++
+                    }
                 }
                 emit()
             }
         }
+        if (useOnline) Log.d("tbko", "보냄 Google $sentGoogle · Gemini $sentGemini / 새 조각 ${ask.size}")
         // Gemini 를 불렀는데 실패해 남은 초벌은 저장하지 않음(다음에 다시 Gemini 로)
         val backup = HashSet<String>()
         for ((p, v) in draft) if (p !in done) {
@@ -463,6 +540,7 @@ object Zh2Ko {
     fun peek(text: String): String? {
         val t = text.trim()
         return fixed(t) ?: synchronized(cache) { cache[t] } ?: synchronized(geminiCache) { geminiCache[t] }
+            ?: synchronized(draftCache) { draftCache[t] }
     }
 
     private fun fixed(text: String): String? {
