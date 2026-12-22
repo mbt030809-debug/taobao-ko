@@ -1,14 +1,19 @@
 package com.mbt.taobaoko
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.WindowInsets
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -16,11 +21,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : Activity() {
     private val scope = CoroutineScope(Dispatchers.Main)
     private lateinit var status: TextView
     private lateinit var keyResult: TextView
+    private lateinit var pickApps: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,7 +40,7 @@ class MainActivity : Activity() {
                 1. [번역 모델 받기] — 오프라인용 중→한·한→영 모델을 받아 두세요(인터넷 안 될 때 자동 사용).
                 2. [접근성 설정 열기] → 설치된 앱 → 타오바오 번역 켜기
                    · '제한된 설정' 안내가 뜨면: 설정 > 애플리케이션 > 타오바오 번역 > 오른쪽 위 ⋮ > 제한된 설정 허용 후 다시 켜기
-                3. 타오바오·징동을 열면 오른쪽 아래에 '한'·'영' 버튼이 뜸
+                3. [번역할 앱 고르기]에서 앱을 고르고 그 앱을 열면 오른쪽 아래에 '한'·'영' 버튼이 뜸
                    · '한' 짧게 누르기: 번역 켜기/끄기 (파랑 = 켜짐, 번역 중 '…', 모델 받는 중 '↓')
                    · '한' 꾹 누르기: 진동 후 끌어서 위치 이동 ('영' 버튼도 함께 이동, 자리 기억)
                    · '영' 누르기: 입력창에 적은 한글을 영어로 바꿔 넣기 (직접 입력이 안 되는 창은 클립보드에 복사)
@@ -50,6 +57,11 @@ class MainActivity : Activity() {
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
         val prefs = getSharedPreferences(TranslateService.PREFS, MODE_PRIVATE)
+        TranslateService.loadTargets(prefs)
+        pickApps = Button(this).apply {
+            text = pickLabel()
+            setOnClickListener { chooseApps() }
+        }
         val auto = Switch(this).apply {
             text = "자동 번역 (앱 열면 바로, 페이지 바뀌면 다시)"
             isChecked = prefs.getBoolean(TranslateService.KEY_AUTO, true)
@@ -89,6 +101,7 @@ class MainActivity : Activity() {
             addView(status)
             addView(download)
             addView(a11y)
+            addView(pickApps)
             addView(auto)
             addView(online)
             addView(keyBox)
@@ -106,6 +119,74 @@ class MainActivity : Activity() {
             insets
         }
         setContentView(root)
+    }
+
+    private fun pickLabel() = "번역할 앱 고르기 (${TranslateService.targets.size}개 선택됨)"
+
+    /** 폰에 깔린 앱(홈 화면에 아이콘이 있는 앱) 중 번역할 앱을 고름. 고른 앱이 맨 위. */
+    private fun chooseApps() {
+        pickApps.isEnabled = false
+        scope.launch {
+            val apps = try {
+                withContext(Dispatchers.Default) {
+                    val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    packageManager.queryIntentActivities(launcher, 0)
+                        .distinctBy { it.activityInfo.packageName }
+                        .filter { it.activityInfo.packageName != packageName }
+                        .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
+                        .sortedWith(compareBy({ it.first !in TranslateService.targets }, { it.second.lowercase() }))
+                }
+            } finally {
+                pickApps.isEnabled = true
+            }
+            if (!isFinishing) showAppDialog(apps)
+        }
+    }
+
+    private fun showAppDialog(apps: List<Pair<String, String>>) {
+        val picked = TranslateService.targets.toMutableSet()
+        var shown = apps
+        val list = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_MULTIPLE }
+        fun fill(query: String) {
+            shown = apps.filter { it.second.contains(query, ignoreCase = true) || it.first.contains(query, ignoreCase = true) }
+            list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, shown.map { it.second })
+            shown.forEachIndexed { i, a -> list.setItemChecked(i, a.first in picked) }
+        }
+        list.setOnItemClickListener { _, _, i, _ ->
+            val pkg = shown[i].first
+            if (list.isItemChecked(i)) picked.add(pkg) else picked.remove(pkg)
+        }
+        val search = EditText(this).apply {
+            hint = "앱 이름 검색"
+            setSingleLine()
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) = fill(s?.toString()?.trim().orEmpty())
+            })
+        }
+        fill("")
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, 0, pad, 0)
+            addView(TextView(this@MainActivity).apply {
+                text = "온라인 번역을 켜면 고른 앱 화면의 중국어 글이 Google·Gemini 로 전송됩니다. 대화·금융 앱은 주의하세요."
+            })
+            addView(search)
+            addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("번역할 앱")
+            .setView(box)
+            .setPositiveButton("저장") { _, _ ->
+                getSharedPreferences(TranslateService.PREFS, MODE_PRIVATE).edit()
+                    .putStringSet(TranslateService.KEY_TARGETS, picked.toSet()).apply()
+                TranslateService.targets = picked.toSet()
+                pickApps.text = pickLabel()
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     override fun onResume() {

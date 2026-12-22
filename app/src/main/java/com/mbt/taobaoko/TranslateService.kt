@@ -46,7 +46,7 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 
 /**
- * 대상 앱(타오바오·징동)이 앞에 있을 때 '한'·'영' 버튼 표시.
+ * 대상 앱(첫 화면에서 고른 앱, 기본 타오바오·징동)이 앞에 있을 때 '한'·'영' 버튼 표시.
  * - '한' 탭: 번역 켜기/끄기. '한' 꾹 누르기: 버튼 위치 이동('영' 버튼 함께 이동).
  * - '영' 탭: 입력창에 적은 한글을 영어로 번역해 바로 교체(실패 시 클립보드 복사).
  * - 키보드(IME) 영역은 번역 오버레이에서 제외.
@@ -54,8 +54,14 @@ import kotlin.math.abs
  */
 class TranslateService : AccessibilityService() {
     companion object {
-        // 버튼이 뜨는 앱: 타오바오, 징동
-        val TARGETS = setOf("com.taobao.taobao", "com.jingdong.app.mall")
+        // 버튼이 뜨는 앱. 첫 화면에서 고름. 고른 적이 없으면 타오바오·징동
+        val DEFAULT_TARGETS = setOf("com.taobao.taobao", "com.jingdong.app.mall")
+        const val KEY_TARGETS = "targets"
+        @Volatile var targets: Set<String> = DEFAULT_TARGETS
+
+        fun loadTargets(prefs: android.content.SharedPreferences) {
+            targets = prefs.getStringSet(KEY_TARGETS, null)?.toSet() ?: DEFAULT_TARGETS
+        }
         @Volatile var running = false
         @Volatile var lastStatus = "아직 실행 기록 없음" // 앱 첫 화면에 표시
         const val PREFS = "settings"
@@ -99,6 +105,7 @@ class TranslateService : AccessibilityService() {
 
     override fun onServiceConnected() {
         running = true
+        loadTargets(prefs)
         Zh2Ko.useOnline = prefs.getBoolean(KEY_ONLINE, true)
         Zh2Ko.load(filesDir)
         Zh2Ko.setKey(prefs.getString(KEY_GEMINI, "").orEmpty())
@@ -381,7 +388,7 @@ class TranslateService : AccessibilityService() {
                 updateImeMask()
                 // 우리 오버레이가 낸 소식만 무시. 우리 설정 화면으로 오면 번역을 지움
                 if ((pkg == packageName && e.className?.toString() != MainActivity::class.java.name) || pkg == "com.android.systemui" || pkg == imePackage()) return
-                val nowTarget = pkg in TARGETS
+                val nowTarget = pkg in targets
                 if (nowTarget != inTarget) {
                     inTarget = nowTarget
                     val vis = if (inTarget) View.VISIBLE else View.GONE
@@ -395,10 +402,10 @@ class TranslateService : AccessibilityService() {
                 if (inTarget) schedule() else clear()
             }
             // 배너·글자 흐름 같은 작은 자동 스크롤은 무시하고, 사용자가 목록을 넘길 때만
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in TARGETS && on) {
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (pkg in targets && on) {
                 if (!(e.scrollDeltaX == 0 && e.scrollDeltaY == 0) && isBigScroll(e)) screenMoving()
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in TARGETS && on) {
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in targets && on) {
                 val now = SystemClock.uptimeMillis()
                 // 스크롤 중엔 이 소식이 쏟아져 주 처리 줄을 막고 터치 처리가 밀림 → 건너뜀
                 if (now - lastMoveAt < 700) return
@@ -477,7 +484,7 @@ class TranslateService : AccessibilityService() {
     private fun targetRoot(ws: List<AccessibilityWindowInfo> = windows): AccessibilityNodeInfo? =
         ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             .sortedByDescending { it.layer }
-            .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in TARGETS } }
+            .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in targets } }
 
     private fun bounds(w: AccessibilityWindowInfo) = Rect().also { w.getBoundsInScreen(it) }
 
@@ -485,14 +492,14 @@ class TranslateService : AccessibilityService() {
     private fun isFloating(w: AccessibilityWindowInfo) = w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
         (w.isInPictureInPictureMode || bounds(w).let { it.width().toLong() * it.height() * 3 < screenW.toLong() * screenH })
 
-    /** 화면을 차지한 맨 위 앱 창이 타오바오·징동인지. */
+    /** 화면을 차지한 맨 위 앱 창이 대상 앱인지. */
     private fun targetInFront(ws: List<AccessibilityWindowInfo> = windows) = ws
         .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !isFloating(it) }
-        .maxByOrNull { it.layer }?.root?.packageName?.toString() in TARGETS
+        .maxByOrNull { it.layer }?.root?.packageName?.toString() in targets
 
     /** 번역하지 않을 영역: 키보드와 떠 있는 창. */
     private fun excludedRects(ws: List<AccessibilityWindowInfo> = windows): List<Rect> = listOfNotNull(imeRect(ws)) +
-        ws.filter { isFloating(it) && it.root?.packageName?.toString() !in TARGETS }.map { bounds(it) }
+        ws.filter { isFloating(it) && it.root?.packageName?.toString() !in targets }.map { bounds(it) }
 
     /** 지금 상자가 있으면 둔 채 새 번역으로 바꿔 끼움. */
     private fun translateScreen(manual: Boolean) {

@@ -3,6 +3,14 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 번역할 앱 고르기: 홈 화면에 아이콘이 있는 앱 목록을 읽기 위함 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <!-- allowBackup=false: 앱 설정에 든 API 키가 백업에 실리지 않게 -->
     <application
         android:allowBackup="false"
