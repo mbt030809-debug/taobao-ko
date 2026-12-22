@@ -1,5 +1,6 @@
 package com.mbt.taobaoko
 
+import android.util.Log
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateLanguage
@@ -20,6 +21,7 @@ import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 
 /**
  * 중국어 → 한국어 번역.
@@ -44,7 +46,12 @@ object Zh2Ko {
     private var file: File? = null
     private val savedAt = HashMap<String, Long>() // 항목별 저장 시각(키: "g|글"=gemini, "a|글"=all). 없으면 저장할 때 지금으로 기록
     private var keyHash = "".hashCode() // 저장된 번역을 만들 때 쓴 키
-    private val saver = Executors.newSingleThreadScheduledExecutor()
+    // 데몬 스레드: 앱이 끝날 때 저장 스레드가 프로세스를 붙잡지 않음. 싱글톤이라 shutdown 은 하지 않음
+    private val saver = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "zh2ko-saver").apply { isDaemon = true }
+    }
+    private val saveLock = Any()
+    @Volatile private var pendingSave: ScheduledFuture<*>? = null
     private val saveQueued = AtomicBoolean()
 
     /** 폰에 저장해 둔 번역을 읽음. setKey 보다 먼저 부름. */
@@ -57,24 +64,36 @@ object Zh2Ko {
         try {
             val json = JSONObject(f.readText())
             if (json.optInt("v", 0) != FILE_VERSION) { f.delete(); return } // 버전 없는 옛 파일·다른 버전은 버림(번역은 다시 만들면 됨)
-            keyHash = json.getInt("key")
+            val newKey = json.getInt("key")
             val now = System.currentTimeMillis()
+            // 임시 맵에 전부 읽은 뒤 성공했을 때만 한 번에 반영(읽다 실패하면 반쯤 읽힌 상태가 남지 않게)
+            val tmpGemini = LinkedHashMap<String, String>()
+            val tmpAll = LinkedHashMap<String, String>()
+            val tmpSavedAt = HashMap<String, Long>()
             fun read(name: String, tag: String, into: MutableMap<String, String>) {
                 val list = json.getJSONArray(name)
-                synchronized(into) {
-                    for (i in 0 until list.length()) list.getJSONArray(i).let {
-                        val t = it.getLong(2)
-                        if (now - t in 0..SAVE_TTL_MS) { // 만료·미래 시각 항목은 버림
-                            into[it.getString(0)] = it.getString(1)
-                            synchronized(savedAt) { savedAt[tag + it.getString(0)] = t }
-                        }
+                for (i in 0 until list.length()) list.getJSONArray(i).let {
+                    val t = it.getLong(2)
+                    if (now - t in 0..SAVE_TTL_MS) { // 만료·미래 시각 항목은 버림
+                        into[it.getString(0)] = it.getString(1)
+                        tmpSavedAt[tag + it.getString(0)] = t
                     }
                 }
             }
-            read("gemini", "g|", geminiCache)
-            read("all", "a|", cache)
+            read("gemini", "g|", tmpGemini)
+            read("all", "a|", tmpAll)
+            keyHash = newKey
+            synchronized(geminiCache) { geminiCache.putAll(tmpGemini) }
+            synchronized(cache) { cache.putAll(tmpAll) }
+            synchronized(savedAt) { savedAt.putAll(tmpSavedAt) }
         } catch (e: Exception) {
-            f.delete() // 깨진 파일은 버림
+            // 깨진 파일은 버림. 메모리 상태도 비움
+            Log.w("Zh2Ko", "저장 번역 읽기 실패: ${e.javaClass.simpleName}")
+            keyHash = "".hashCode()
+            synchronized(geminiCache) { geminiCache.clear() }
+            synchronized(cache) { cache.clear() }
+            synchronized(savedAt) { savedAt.clear() }
+            f.delete()
         }
     }
 
@@ -99,12 +118,24 @@ object Zh2Ko {
 
     /** 잠시 모았다가 한 번에 저장. */
     fun scheduleSave() {
-        if (file != null && saveQueued.compareAndSet(false, true)) saver.schedule(::save, 3, TimeUnit.SECONDS)
+        if (file != null && saveQueued.compareAndSet(false, true)) pendingSave = saver.schedule(::save, 3, TimeUnit.SECONDS)
+    }
+
+    /** 대기 중인 저장이 있으면 지금 바로 실행(서비스가 끝날 때 부름). 없으면 아무것도 안 함. */
+    fun flush() {
+        if (!saveQueued.get()) return
+        pendingSave?.cancel(false)
+        save()
     }
 
     private fun save() {
+        synchronized(saveLock) { saveBody() }
+    }
+
+    private fun saveBody() {
         saveQueued.set(false)
         val f = file ?: return
+        val tmp = File(f.path + ".tmp")
         try {
             val now = System.currentTimeMillis()
             val fresh = HashMap<String, Long>()
@@ -120,11 +151,15 @@ object Zh2Ko {
             val json = JSONObject().put("v", FILE_VERSION).put("key", keyHash)
                 .put("gemini", dump(geminiCache, "g|")).put("all", dump(cache, "a|"))
             synchronized(savedAt) { savedAt.clear(); savedAt.putAll(fresh) } // 밀려난 항목의 시각은 버림
-            val tmp = File(f.path + ".tmp")
             tmp.writeText(json.toString())
-            tmp.renameTo(f)
+            if (!tmp.renameTo(f)) {
+                Log.w("Zh2Ko", "저장 번역 이름 바꾸기 실패")
+                tmp.delete()
+            }
         } catch (e: Exception) {
             // 저장 실패: 메모리 캐시로 계속 씀
+            Log.w("Zh2Ko", "저장 번역 쓰기 실패: ${e.javaClass.simpleName}")
+            tmp.delete()
         }
     }
 
@@ -360,7 +395,7 @@ object Zh2Ko {
         var byGemini = 0
         var geminiTried = false
         if (useOnline && geminiKey.isNotEmpty()) synchronized(geminiCache) {
-            for (p in pending) geminiCache[p]?.let { done[p] = it; online.add(p) }
+            for (p in pending) geminiCache[p]?.let { done[p] = it; online.add(p); byGemini++ } // 저장된 Gemini 결과는 Gemini 로 셈
         }
         val ask = pending.filter { it !in done }
         val useGemini = useOnline && geminiKey.isNotEmpty() && ask.isNotEmpty() &&
@@ -590,6 +625,7 @@ private suspend fun geminiTranslate(lines: List<String>, key: String): List<Stri
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("x-goog-api-key", key)
             }
+            try {
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
             if (code != 200) {
@@ -616,6 +652,9 @@ private suspend fun geminiTranslate(lines: List<String>, key: String): List<Stri
             Zh2Ko.scheduleSave()
             Zh2Ko.geminiError = ""
             out
+            } finally {
+                conn.disconnect()
+            }
         } catch (e: Exception) {
             Zh2Ko.geminiError = "연결 실패 ${e.javaClass.simpleName}"
             null

@@ -28,6 +28,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -82,7 +83,9 @@ class TranslateService : AccessibilityService() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val handler = Handler(Looper.getMainLooper())
     private val rerun = Runnable { translateScreen(manual = false) }
-    private val recognizer by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+    private var recognizerClient: TextRecognizer? = null
+    private fun recognizer(): TextRecognizer = recognizerClient
+        ?: TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()).also { recognizerClient = it }
     private var job: Job? = null
     private var engJob: Job? = null
     private var on = false
@@ -255,12 +258,12 @@ class TranslateService : AccessibilityService() {
     }
 
     /** 현재 떠 있는 키보드(IME) 창 영역. 없으면 null. */
-    private fun imeRect(): Rect? = windows
+    private fun imeRect(ws: List<AccessibilityWindowInfo> = windows): Rect? = ws
         .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
         ?.let { w -> Rect().also { w.getBoundsInScreen(it) }.takeIf { !it.isEmpty } }
 
-    private fun updateImeMask() {
-        overlay.setExcludeRects(excludedRects())
+    private fun updateImeMask(ws: List<AccessibilityWindowInfo> = windows) {
+        overlay.setExcludeRects(excludedRects(ws))
     }
 
     private fun paintButton() {
@@ -471,8 +474,8 @@ class TranslateService : AccessibilityService() {
      * 화면 맨 위 대상 앱 창의 루트.
      * (rootInActiveWindow는 '한' 버튼을 누른 직후 버튼 창을 가리킬 수 있어 쓰지 않음)
      */
-    private fun targetRoot(): AccessibilityNodeInfo? =
-        windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+    private fun targetRoot(ws: List<AccessibilityWindowInfo> = windows): AccessibilityNodeInfo? =
+        ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             .sortedByDescending { it.layer }
             .firstNotNullOfOrNull { w -> w.root?.takeIf { it.packageName?.toString() in TARGETS } }
 
@@ -483,19 +486,20 @@ class TranslateService : AccessibilityService() {
         (w.isInPictureInPictureMode || bounds(w).let { it.width().toLong() * it.height() * 3 < screenW.toLong() * screenH })
 
     /** 화면을 차지한 맨 위 앱 창이 타오바오·징동인지. */
-    private fun targetInFront() = windows
+    private fun targetInFront(ws: List<AccessibilityWindowInfo> = windows) = ws
         .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !isFloating(it) }
         .maxByOrNull { it.layer }?.root?.packageName?.toString() in TARGETS
 
     /** 번역하지 않을 영역: 키보드와 떠 있는 창. */
-    private fun excludedRects(): List<Rect> = listOfNotNull(imeRect()) +
-        windows.filter { isFloating(it) && it.root?.packageName?.toString() !in TARGETS }.map { bounds(it) }
+    private fun excludedRects(ws: List<AccessibilityWindowInfo> = windows): List<Rect> = listOfNotNull(imeRect(ws)) +
+        ws.filter { isFloating(it) && it.root?.packageName?.toString() !in TARGETS }.map { bounds(it) }
 
     /** 지금 상자가 있으면 둔 채 새 번역으로 바꿔 끼움. */
     private fun translateScreen(manual: Boolean) {
         job?.cancel()
         runMoveAt = lastMoveAt
-        if (!targetInFront()) {
+        val ws0 = windows
+        if (!targetInFront(ws0)) {
             log("번역 안 함: 대상 앱이 앞에 없음")
             overlay.show(emptyList())
             button.text = "한"
@@ -503,9 +507,10 @@ class TranslateService : AccessibilityService() {
         }
         val started = SystemClock.uptimeMillis()
         log("번역 시작")
-        updateImeMask()
+        updateImeMask(ws0)
         button.text = "…"
         job = scope.launch {
+            var shotBmp: Bitmap? = null
             try {
                 Zh2Ko.useOnline = prefs.getBoolean(KEY_ONLINE, true)
                 if (!Zh2Ko.useOnline && !Zh2Ko.isReady()) {
@@ -526,12 +531,14 @@ class TranslateService : AccessibilityService() {
                     if (overlay.shown.isNotEmpty()) { overlay.visibility = View.INVISIBLE; delay(80) }
                     screenshotWithRetry()
                 } finally { overlay.visibility = View.VISIBLE }
+                shotBmp = shot.bmp
                 val tShot = SystemClock.uptimeMillis()
-                val excluded = excludedRects()
+                val ws = windows
+                val excluded = excludedRects(ws)
                 val statusBar = wm.currentWindowMetrics.windowInsets
                     .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
                 overlay.setExcludeRects(excluded)
-                val root = targetRoot()
+                val root = targetRoot(ws)
                 val nodes = root?.let { r -> withContext(Dispatchers.Default) { collectNodes(r) } }.orEmpty()
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                 shownTexts = nodes.map { it.text }.toSet()
@@ -566,7 +573,8 @@ class TranslateService : AccessibilityService() {
                 status("번역 실패: ${e.javaClass.simpleName} ${e.message}", toast = true)
                 overlay.show(emptyList())
             } finally {
-                button.text = "한"
+                shotBmp?.recycle()
+                if (job === coroutineContext[Job]) button.text = "한"
             }
         }
     }
@@ -722,8 +730,17 @@ class TranslateService : AccessibilityService() {
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
                 val hb = r.hardwareBuffer
-                val bmp = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
-                hb.close()
+                val bmp = try {
+                    Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                } catch (e: OutOfMemoryError) {
+                    null
+                } finally {
+                    hb.close()
+                }
+                if (!cont.isActive) {
+                    bmp?.recycle()
+                    return
+                }
                 cont.resume(Shot(bmp, 0))
             }
             override fun onFailure(code: Int) = cont.resume(Shot(null, code))
@@ -731,7 +748,7 @@ class TranslateService : AccessibilityService() {
     }
 
     private suspend fun ocrLines(bmp: Bitmap): List<Src> = try {
-        recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
+        recognizer().process(InputImage.fromBitmap(bmp, 0)).await()
             .textBlocks.flatMap { it.lines }
             .filter { hasChinese(it.text) && it.boundingBox != null }
             .map { Src(it.boundingBox!!, it.text) }
@@ -746,7 +763,12 @@ class TranslateService : AccessibilityService() {
         running = false
         scope.cancel()
         handler.removeCallbacksAndMessages(null)
-        runCatching { wm.removeView(overlay); wm.removeView(button); wm.removeView(engButton) }
+        runCatching { wm.removeView(overlay) }
+        runCatching { wm.removeView(button) }
+        runCatching { wm.removeView(engButton) }
+        runCatching { recognizerClient?.close() }
+        recognizerClient = null
+        runCatching { Zh2Ko.flush() }
         super.onDestroy()
     }
 }

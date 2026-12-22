@@ -21,7 +21,12 @@ class OverlayView(ctx: Context) : View(ctx) {
     private var excludeRects = emptyList<Rect>() // 키보드·영상 창 영역: 이 위에는 번역을 그리지 않음
     private val dp = resources.displayMetrics.density
     private val bg = Paint().apply { color = 0x80FFFFFF.toInt() } // 흰색, 50% 투명
-    private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10 * dp // 모든 주석 글자 크기 10dp
+        color = 0xFF1558B0.toInt() // 원문과 구별되는 파란 글씨
+    }
+    private var layouts = emptyList<StaticLayout>() // show() 때 만든 글자 배치 캐시
+    private var boxWidths = IntArray(0) // 상자마다 배경 너비(캐시)
     private val loc = IntArray(2)
 
     val shown get() = items
@@ -40,12 +45,17 @@ class OverlayView(ctx: Context) : View(ctx) {
             sources.filter { it.top >= r.bottom - r.height() / 4 && it.top > r.top && it.left < r.right && it.right > r.left }
                 .minOfOrNull { max(0, it.top - r.bottom) } ?: Int.MAX_VALUE
         }
+        layouts = list.mapIndexed { i, it -> fit(it.text, it.rect, room[i]) }
+        boxWidths = IntArray(layouts.size) { i ->
+            val l = layouts[i]
+            if (l.lineCount == 0) 0
+            else min(ceil((0 until l.lineCount).maxOf { n -> l.getLineWidth(n) }).toInt(), l.width)
+        }
         invalidate()
     }
 
-    private fun makeLayout(text: String, w: Int, size: Float, lines: Int): StaticLayout {
-        val p = TextPaint(tp).apply { textSize = size }
-        return StaticLayout.Builder.obtain(text, 0, text.length, p, w)
+    private fun makeLayout(text: String, w: Int, lines: Int): StaticLayout {
+        return StaticLayout.Builder.obtain(text, 0, text.length, tp, w)
             .setIncludePad(false)
             .setMaxLines(lines)
             .setEllipsize(TextUtils.TruncateAt.END)
@@ -56,7 +66,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     private fun fit(text: String, r: Rect, space: Int): StaticLayout {
         val size = 10 * dp
         val w = max(r.width(), (48 * dp).toInt())
-        return makeLayout(text, w, size, if (space >= size * 2.4f) 2 else 1)
+        return makeLayout(text, w, if (space >= size * 2.4f) 2 else 1)
     }
 
     override fun onDraw(c: Canvas) {
@@ -66,9 +76,8 @@ class OverlayView(ctx: Context) : View(ctx) {
         c.translate(-loc[0].toFloat(), -loc[1].toFloat())
         excludeRects.forEach { c.clipOutRect(it) } // 키보드·영상 창 제외
         items.forEachIndexed { i, it ->
-            val l = fit(it.text, it.rect, room[i])
-            l.paint.color = 0xFF1558B0.toInt() // 원문과 구별되는 파란 글씨
-            val w = min(ceil((0 until l.lineCount).maxOf { n -> l.getLineWidth(n) }).toInt(), l.width)
+            val l = layouts[i]
+            val w = boxWidths[i]
             c.save()
             c.translate(it.rect.left.toFloat(), it.rect.bottom.toFloat())
             c.drawRect(0f, 0f, w + 2 * dp, l.height.toFloat(), bg)
