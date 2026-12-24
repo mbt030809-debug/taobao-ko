@@ -14,8 +14,11 @@ import kotlin.math.min
 
 /** 번역문을 원문 바로 아래에 작은 주석으로 그림(원문은 안 가림). 터치는 아래 앱으로 그대로 통과. */
 class OverlayView(ctx: Context) : View(ctx) {
-    data class Item(val rect: Rect, val text: String)
+    data class Item(val id: Int, val rect: Rect, val text: String)
 
+    private class Laid(val item: Item, val lines: Int, val layout: StaticLayout)
+
+    private var laid = emptyMap<Int, Laid>() // id → 만든 글자 배치 (같은 글·자리면 다시 씀)
     private var items = emptyList<Item>()
     private var room = IntArray(0) // 상자마다 바로 아래 원문까지 비어 있는 높이
     private var excludeRects = emptyList<Rect>() // 키보드·영상 창 영역: 이 위에는 번역을 그리지 않음
@@ -45,7 +48,15 @@ class OverlayView(ctx: Context) : View(ctx) {
             sources.filter { it.top >= r.bottom - r.height() / 4 && it.top > r.top && it.left < r.right && it.right > r.left }
                 .minOfOrNull { max(0, it.top - r.bottom) } ?: Int.MAX_VALUE
         }
-        layouts = list.mapIndexed { i, it -> fit(it.text, it.rect, room[i]) }
+        val next = HashMap<Int, Laid>()
+        layouts = list.mapIndexed { i, it ->
+            val lines = linesFor(room[i])
+            val old = laid[it.id]?.takeIf { o -> o.item == it && o.lines == lines }
+            val layout = old?.layout ?: fit(it.text, it.rect, lines)
+            next[it.id] = Laid(it, lines, layout)
+            layout
+        }
+        laid = next
         boxWidths = IntArray(layouts.size) { i ->
             val l = layouts[i]
             if (l.lineCount == 0) 0
@@ -63,10 +74,11 @@ class OverlayView(ctx: Context) : View(ctx) {
     }
 
     /** 주석 글자 배치. 크기는 모두 같음(10dp). 아래가 비어 있으면 두 줄까지, 길면 … */
-    private fun fit(text: String, r: Rect, space: Int): StaticLayout {
-        val size = 10 * dp
+    private fun linesFor(space: Int) = if (space >= 10 * dp * 2.4f) 2 else 1
+
+    private fun fit(text: String, r: Rect, lines: Int): StaticLayout {
         val w = max(r.width(), (48 * dp).toInt())
-        return makeLayout(text, w, if (space >= size * 2.4f) 2 else 1)
+        return makeLayout(text, w, lines)
     }
 
     override fun onDraw(c: Canvas) {

@@ -37,7 +37,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
@@ -77,7 +76,7 @@ class TranslateService : AccessibilityService() {
     }
 
     // desc: 화면에 안 보이는 설명 글(아이콘 버튼 등). 그 자리에 실제 글자가 찍혀 있을 때만 그림
-    private data class Src(val rect: Rect, val text: String, val desc: Boolean = false)
+    private data class Src(val rect: Rect, val text: String, val desc: Boolean = false, val node: AccessibilityNodeInfo? = null)
 
     private lateinit var wm: WindowManager
     private lateinit var overlay: OverlayView
@@ -92,11 +91,13 @@ class TranslateService : AccessibilityService() {
     private var recognizerClient: TextRecognizer? = null
     private fun recognizer(): TextRecognizer = recognizerClient
         ?: TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()).also { recognizerClient = it }
-    private var job: Job? = null
+    private var job: Job? = null // 화면 읽기(캡처·OCR·비교). 새로 시작하면 앞의 것은 취소
+    private var runSeq = 0 // 마지막 화면 읽기 번호(진단 글을 옛 번역이 덮지 않게)
+    private val translating = HashSet<String>() // 번역 중인 글자(key). 번역은 화면이 바뀌어도 취소하지 않음
     private var engJob: Job? = null
     private var on = false
     private var inTarget = false
-    private var shownTexts = emptySet<String>() // 지금 번역해 둔 화면의 글자들 (화면 바뀜 감지용)
+    private val model = ScreenModel() // 지금 화면의 글자 항목과 번역
     private var lastCheck = 0L
     private var runInfo = "" // 마지막 번역 결과
     // 실제 화면 크기 (displayMetrics는 접이식 등에서 실제와 달라 버튼이 화면 밖에 걸렸음)
@@ -365,8 +366,13 @@ class TranslateService : AccessibilityService() {
         handler.removeCallbacks(rerun)
         job?.cancel()
         button.text = "한"
+        dropItems()
+    }
+
+    /** 항목과 상자를 모두 버림. 늦게 온 번역은 항목이 없으면 화면에 안 뜸. */
+    private fun dropItems() {
+        model.clear()
         overlay.show(emptyList())
-        shownTexts = emptySet()
     }
 
     /** 터치·스크롤: 상자를 바로 지우고, 조용해지면 다시 번역. 움직이는 동안은 계속 미뤄짐. */
@@ -448,14 +454,15 @@ class TranslateService : AccessibilityService() {
           try {
             val texts = withContext(Dispatchers.Default) { collectNodes(root).map { it.text }.toSet() }
             if (moveAt != lastMoveAt || !on || job?.isActive == true || handler.hasCallbacks(rerun)) return@launch // 그 사이 움직임
-            if (texts.isEmpty() && shownTexts.isEmpty()) return@launch
-            val same = texts.count { it in shownTexts }
-            if (same < maxOf(texts.size, shownTexts.size) / 2) {
-                log("페이지바뀜 판정 $same/${texts.size}/${shownTexts.size}")
+            val shown = model.nodeTexts
+            if (texts.isEmpty() && shown.isEmpty()) return@launch
+            val same = texts.count { it in shown }
+            if (same < maxOf(texts.size, shown.size) / 2) {
+                log("페이지바뀜 판정 $same/${texts.size}/${shown.size}")
                 schedule()
-            } else if (shownTexts.size - same >= 4) {
-                // 팝업 닫기처럼 번역해 둔 글 여러 개가 사라짐: 상자를 둔 채 다시 번역해 바꿔 끼움
-                log("글 사라짐 ${shownTexts.size - same}/${shownTexts.size}")
+            } else if (shown.size - same >= 4) {
+                // 팝업 닫기처럼 번역해 둔 글 여러 개가 사라짐: 바뀐 항목만 갈아 끼움
+                log("글 사라짐 ${shown.size - same}/${shown.size}")
                 handler.postDelayed(rerun, 700)
             }
           } catch (e: CancellationException) {
@@ -501,14 +508,15 @@ class TranslateService : AccessibilityService() {
     private fun excludedRects(ws: List<AccessibilityWindowInfo> = windows): List<Rect> = listOfNotNull(imeRect(ws)) +
         ws.filter { isFloating(it) && it.root?.packageName?.toString() !in targets }.map { bounds(it) }
 
-    /** 지금 상자가 있으면 둔 채 새 번역으로 바꿔 끼움. */
+    /** 화면을 읽어 항목 모델과 비교. 같은 항목의 상자는 둔 채 바뀐 것만 갈아 끼움. */
     private fun translateScreen(manual: Boolean) {
         job?.cancel()
         runMoveAt = lastMoveAt
+        val run = ++runSeq
         val ws0 = windows
         if (!targetInFront(ws0)) {
             log("번역 안 함: 대상 앱이 앞에 없음")
-            overlay.show(emptyList())
+            dropItems()
             button.text = "한"
             return
         }
@@ -535,7 +543,9 @@ class TranslateService : AccessibilityService() {
                 }
                 // 상자가 떠 있을 때만 감추고 기다림(캡처에 안 찍히게). 없으면 바로 캡처
                 val shot = try {
-                    if (overlay.shown.isNotEmpty()) { overlay.visibility = View.INVISIBLE; delay(80) }
+                    val wait = overlay.shown.isNotEmpty()
+                    if (model.items.isNotEmpty()) overlay.visibility = View.INVISIBLE // 캡처 중에 온 번역도 안 찍히게
+                    if (wait) delay(80)
                     screenshotWithRetry()
                 } finally { overlay.visibility = View.VISIBLE }
                 shotBmp = shot.bmp
@@ -548,12 +558,11 @@ class TranslateService : AccessibilityService() {
                 val root = targetRoot(ws)
                 val nodes = root?.let { r -> withContext(Dispatchers.Default) { collectNodes(r) } }.orEmpty()
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
-                shownTexts = nodes.map { it.text }.toSet()
                 val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
                     ?: ", 캡처 실패(코드 ${shot.error})"
                 val bmp = shot.bmp
                 // 먼저: 전에 번역한 작은 글자 칸은 OCR을 기다리지 않고 바로 띄움
-                if (overlay.shown.isEmpty()) {
+                if (model.items.isEmpty()) {
                     val maxH = 48 * resources.displayMetrics.density
                     showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH })
                 }
@@ -567,63 +576,108 @@ class TranslateService : AccessibilityService() {
                     bmp?.recycle()
                 }
                 val tOcr = SystemClock.uptimeMillis()
-                val newTexts = srcs.count { Zh2Ko.peek(it.text) == null }
-                val items = addTranslated(srcs)
-                log("단계 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes} · 번역 ${SystemClock.uptimeMillis() - tOcr}ms (새 글 $newTexts/${srcs.size})")
-                log("번역 끝 ${SystemClock.uptimeMillis() - started}ms")
+                if (staleResult()) { log("낡은 화면 버림"); return@launch }
+                val windowId = root?.windowId ?: -1
+                val diff = model.update(
+                    srcs.map { Seen(it.rect, it.text, it.node, windowId) },
+                    nodes.map { it.text }.toSet(),
+                    tolerance = (2 * resources.displayMetrics.density).toInt(),
+                )
+                for (item in model.items) Zh2Ko.lookup(item.source)?.let {
+                    item.offer(it.text, if (it.final) Level.FINAL else Level.DRAFT)
+                }
+                val newTexts = model.items.count { it.translation == null }
+                render()
+                log("단계 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes}ms (새 글 $newTexts/${srcs.size})")
+                log("비교 유지 ${diff.kept} · 이동 ${diff.moved} · 추가 ${diff.added} · 삭제 ${diff.removed}")
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
-                status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${srcs.size}(${Zh2Ko.lastEngines})$capture",
-                    toast = manual && items.isEmpty())
+                var asked = 0
+                var engines = "새 번역 없음"
+                fun report(toast: Boolean) {
+                    if (run != runSeq) return
+                    status("$app: 글자 ${nodes.size} · OCR 줄 ${ocr.size} → 번역 ${overlay.shown.size}($engines)$capture" +
+                        " · 유지 ${diff.kept} · 이동 ${diff.moved} · 추가 ${diff.added} · 삭제 ${diff.removed} · 요청 조각 $asked",
+                        toast = toast)
+                }
+                val started2 = translatePending(onAsked = { asked = it; report(toast = false) }) {
+                    engines = Zh2Ko.lastEngines
+                    log("번역 끝 ${SystemClock.uptimeMillis() - started}ms")
+                    report(toast = manual && overlay.shown.isEmpty())
+                }
+                if (!started2) report(toast = manual && overlay.shown.isEmpty() && model.items.none { it.key in translating })
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 status("번역 실패: ${e.javaClass.simpleName} ${e.message}", toast = true)
-                overlay.show(emptyList())
+                dropItems()
             } finally {
                 shotBmp?.recycle()
-                if (job === coroutineContext[Job]) button.text = "한"
+                if (job === coroutineContext[Job]) updateButton(reading = false)
             }
         }
     }
 
-    /** 사전·캐시에 있는 번역만 곧바로 띄움(인터넷 안 기다림). */
+    /** 사전·캐시에 있는 번역만 곧바로 띄움(OCR 안 기다림). 미리보기라 모델에는 안 넣고 id 는 음수. */
     private fun showKnown(src: List<Src>) {
-        val items = src.mapNotNull { s ->
-            val t = Zh2Ko.peek(s.text) ?: return@mapNotNull null
-            OverlayView.Item(s.rect, t)
+        val items = src.mapIndexedNotNull { i, s ->
+            val t = Zh2Ko.lookup(s.text)?.text ?: return@mapIndexedNotNull null
+            OverlayView.Item(-1 - i, s.rect, t)
         }
         if (items.isEmpty() || !targetInFront() || staleResult()) return
         log("먼저 ${items.size} 표시")
         overlay.show(items)
     }
 
-    /** 번역해서 보여 줌. 아는 글은 먼저, 나머지는 온라인 배치 번역(실패 시 오프라인 모델). */
-    private suspend fun addTranslated(src: List<Src>): List<OverlayView.Item> {
-        if (src.isEmpty()) {
-            overlay.show(emptyList())
-            return emptyList()
+    /** 모델의 번역을 화면에 그림. 같은 항목의 상자는 그대로, 모델에 없는 상자는 사라짐. */
+    private fun render() {
+        if (!targetInFront()) { dropItems(); return }
+        val items = model.items
+        overlay.show(
+            items.mapNotNull { m -> m.translation?.let { OverlayView.Item(m.id, m.rect, it) } },
+            items.map { it.rect },
+        )
+    }
+
+    private fun updateButton(reading: Boolean = job?.isActive == true) {
+        button.text = if (reading || model.items.any { it.key in translating }) "…" else "한"
+    }
+
+    /**
+     * 새 항목과 아직 확정이 아닌 항목만 번역 (아는 조각 다음은 온라인 배치, 실패 시 오프라인 모델).
+     * 화면 읽기와 따로 돌고, 결과는 그때 모델에 같은 글자가 있을 때만 적용. 시작한 것이 있으면 true.
+     */
+    private fun translatePending(onAsked: (Int) -> Unit, onDone: () -> Unit): Boolean {
+        val pending = model.items.filter {
+            (it.translation == null || (Zh2Ko.useOnline && it.level != Level.FINAL)) && it.key !in translating
+        }.distinctBy { it.key }
+        if (pending.isEmpty()) return false
+        val keys = pending.map { it.key }
+        val texts = pending.map { it.source }
+        translating.addAll(keys)
+        fun applyParts(part: List<String?>, finals: List<Boolean>) {
+            var changed = false
+            part.forEachIndexed { i, t ->
+                if (t != null && model.offer(keys[i], t, if (finals[i]) Level.FINAL else Level.DRAFT)) changed = true
+            }
+            // 화면을 다시 읽는 중·읽기 직전이면 옛 자리일 수 있어 그리지 않음(읽기가 끝나며 그림)
+            if (changed && job?.isActive != true && !handler.hasCallbacks(rerun)) render()
         }
-        fun items(texts: List<String?>) = src.indices.mapNotNull { i ->
-            val t = texts[i]
-            if (t == null || t.trim() == src[i].text.trim()) null else OverlayView.Item(src[i].rect, t)
-        }
-        val known = items(src.map { Zh2Ko.peek(it.text) })
-        val rects = src.map { it.rect }
-        if (known.size > overlay.shown.size && targetInFront() && !staleResult()) overlay.show(known, rects)
-        val translated = Zh2Ko.translateBatch(src.map { it.text }) { part ->
-            val ready = items(part)
-            if (ready.size >= overlay.shown.size && ready != overlay.shown && targetInFront() && !staleResult()) {
-                log("중간 ${ready.size} 표시")
-                overlay.show(ready, rects)
+        scope.launch {
+            try {
+                val out = Zh2Ko.translateBatch(texts, onAsked) { part, finals -> applyParts(part, finals) }
+                applyParts(out, texts.map { Zh2Ko.lookup(it)?.final == true })
+                translating.removeAll(keys.toSet())
+                onDone()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status("번역 실패: ${e.javaClass.simpleName} ${e.message}", toast = true)
+            } finally {
+                translating.removeAll(keys.toSet())
+                updateButton()
             }
         }
-        kotlin.coroutines.coroutineContext.ensureActive()
-        val out = items(translated)
-        if (staleResult()) { log("낡은 번역 버림"); return emptyList() }
-        if (!targetInFront()) { overlay.show(emptyList()); return out }
-        log("상자 ${out.size} 표시")
-        overlay.show(out, rects)
-        return out
+        return true
     }
 
     private fun status(msg: String, toast: Boolean) {
@@ -643,7 +697,7 @@ class TranslateService : AccessibilityService() {
                 val raw = Rect().also { n.getBoundsInScreen(it) }
                 if (!raw.isEmpty && Rect.intersects(raw, screen)) {
                     val clipped = Rect(raw).apply { intersect(screen) }
-                    out.add(Src(clipped, t!!, desc = n.text.isNullOrBlank()))
+                    out.add(Src(clipped, t!!, desc = n.text.isNullOrBlank(), node = n))
                 }
             }
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
@@ -681,7 +735,7 @@ class TranslateService : AccessibilityService() {
             mine.forEach { used[it] = true }
             val groups = lineGroups(mine.map { ocr[it] })
             if (groups.size == 1) {
-                out.add(Src(Rect(groups[0][0].rect).apply { groups[0].forEach { union(it.rect) } }, n.text))
+                out.add(Src(Rect(groups[0][0].rect).apply { groups[0].forEach { union(it.rect) } }, n.text, node = n.node))
             } else {
                 out.addAll(groups.flatten()) // 칸 하나에 떨어진 글자 여러 곳: 줄마다 따로
             }

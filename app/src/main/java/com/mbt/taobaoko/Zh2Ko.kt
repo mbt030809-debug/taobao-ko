@@ -413,7 +413,9 @@ object Zh2Ko {
     /** 여러 문장을 한 번에 번역(사전·규칙·캐시 → 온라인 배치 → 오프라인 폴백). 영어는 그대로 둠. */
     suspend fun translateBatch(
         texts: List<String>,
-        onPart: (List<String?>) -> Unit = {}, // 묶음이 끝날 때마다 지금까지의 결과(아직 없으면 null)
+        onAsked: (Int) -> Unit = {}, // 이번에 온라인으로 요청한 조각 수(진단용)
+        // 묶음이 끝날 때마다 지금까지의 결과(아직 없으면 null)와 확정(Gemini·사전·저장) 여부
+        onPart: (List<String?>, List<Boolean>) -> Unit = { _, _ -> },
     ): List<String> {
         val results = arrayOfNulls<String>(texts.size)
         // 문장마다 [그대로 둘 조각, 번역할 조각, ...] 으로 나눔 (홀수 번째가 번역 대상)
@@ -437,13 +439,18 @@ object Zh2Ko {
         val online = HashSet<String>()
         fun join(i: Int): String {
             val out = plans.getValue(i).mapIndexed { k, p -> if (k % 2 == 1) have(p) ?: p else p }.joinToString("")
-            return if (texts[i].any { it in "元¥￥" }) yen.replace(out) { it.groupValues[1] + "위안" } else out
+            return yenFix(texts[i], out)
         }
-        fun emit() = onPart(texts.indices.map { i ->
-            results[i] ?: plans[i]?.let { p ->
-                if (p.filterIndexed { k, _ -> k % 2 == 1 }.all { have(it) != null }) join(i) else null
-            }
-        })
+        fun emit() = onPart(
+            texts.indices.map { i ->
+                results[i] ?: plans[i]?.let { p ->
+                    if (p.filterIndexed { k, _ -> k % 2 == 1 }.all { have(it) != null }) join(i) else null
+                }
+            },
+            texts.indices.map { i ->
+                results[i] != null || plans[i]?.filterIndexed { k, _ -> k % 2 == 1 }?.all { it in done } == true
+            },
+        )
         var byGemini = 0
         var geminiTried = false
         if (useOnline && geminiKey.isNotEmpty()) synchronized(geminiCache) {
@@ -457,6 +464,7 @@ object Zh2Ko {
         val geminiAsk = if (useOnline && geminiKey.isNotEmpty() && now >= geminiPausedUntil) {
             synchronized(geminiFailedAt) { ask.filter { p -> geminiFailedAt[p]?.let { now - it >= GEMINI_RETRY_MS } ?: true } }
         } else emptyList()
+        onAsked(if (useOnline) (ask.filter { it !in draft } + geminiAsk).distinct().size else 0)
         emit() // 저장해 둔 조각으로 완성되는 글
         var sentGoogle = 0
         var sentGemini = 0
@@ -536,12 +544,26 @@ object Zh2Ko {
         return results.mapIndexed { i, v -> v ?: texts[i] }
     }
 
-    /** 인터넷 없이 바로 알 수 있는 번역(사전·규칙·캐시). 없으면 null. */
-    fun peek(text: String): String? {
+    /** 저장해 둔 번역. final 이 false 면 Google 초벌 조각이 섞여 있음. */
+    class Known(val text: String, val final: Boolean)
+
+    /** 인터넷 없이 바로 알 수 있는 번역(사전·규칙·캐시·조각 저장분). 조각이 하나라도 없으면 null. */
+    fun lookup(text: String): Known? {
         val t = text.trim()
-        return fixed(t) ?: synchronized(cache) { cache[t] } ?: synchronized(geminiCache) { geminiCache[t] }
-            ?: synchronized(draftCache) { draftCache[t] }
+        (fixed(t) ?: synchronized(cache) { cache[t] })?.let { return Known(it, true) }
+        if (!hasChinese(t)) return null
+        var final = true
+        val out = split(t).mapIndexed { k, p ->
+            if (k % 2 == 0) p
+            else fixed(p) ?: synchronized(geminiCache) { geminiCache[p] }
+                ?: synchronized(draftCache) { draftCache[p] }?.also { final = false }
+                ?: return null
+        }.joinToString("")
+        return Known(yenFix(t, out), final)
     }
+
+    private fun yenFix(source: String, out: String) =
+        if (source.any { it in "元¥￥" }) yen.replace(out) { it.groupValues[1] + "위안" } else out
 
     private fun fixed(text: String): String? {
         glossary[text]?.let { return it }
