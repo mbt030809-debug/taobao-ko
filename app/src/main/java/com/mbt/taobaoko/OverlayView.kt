@@ -16,6 +16,12 @@ import kotlin.math.min
 class OverlayView(ctx: Context) : View(ctx) {
     data class Item(val id: Int, val rect: Rect, val text: String)
 
+    companion object {
+        /** 원문 자리 r(아래 주석 높이 pad 포함)이 area 에 걸치는지. */
+        fun touches(r: Rect, area: Rect, pad: Int) =
+            r.left < area.right && area.left < r.right && r.top < area.bottom && area.top < r.bottom + pad
+    }
+
     private class Laid(val item: Item, val lines: Int, val layout: StaticLayout)
 
     private var laid = emptyMap<Int, Laid>() // id → 만든 글자 배치 (같은 글·자리면 다시 씀)
@@ -39,6 +45,18 @@ class OverlayView(ctx: Context) : View(ctx) {
             excludeRects = rects.map { Rect(it) }
             invalidate()
         }
+    }
+
+    /** area 에 걸친 상자를 바로 숨김(null 이면 전부). 글자 배치는 남겨 다시 띄울 때 씀. */
+    fun hide(area: Rect? = null, pad: Int = 0) {
+        val keep = items.indices.filter { area != null && !touches(items[it].rect, area, pad) }
+        if (keep.size == items.size) return
+        val oldLayouts = layouts
+        val oldWidths = boxWidths
+        layouts = keep.map { oldLayouts[it] }
+        boxWidths = IntArray(keep.size) { oldWidths[keep[it]] }
+        items = keep.map { items[it] }
+        invalidate()
     }
 
     fun show(list: List<Item>, sources: List<Rect> = list.map { it.rect }) {
