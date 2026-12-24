@@ -210,7 +210,7 @@ class MainActivity : Activity() {
                 접근성 서비스: ${if (TranslateService.running) "켜짐" else "꺼짐"}
                 번역 모델: 중→한($zhModel) · 한→영($enModel)
                 마지막 실행: ${TranslateService.lastStatus}
-            """.trimIndent()
+            """.trimIndent() + "\n" + TranslateService.hideReport()
         }
     }
 

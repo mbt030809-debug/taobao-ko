@@ -17,9 +17,14 @@ enum class Level { NONE, DRAFT, FINAL }
 
 /** 화면 항목. rect 는 바꾸지 않음(자리가 바뀌면 새 항목을 만듦). */
 class ScreenItem(
-    val id: Int, val key: String, val source: String, val rect: Rect, val node: Any?, val windowId: Int,
+    val id: Int, key: String, source: String, val rect: Rect, val node: Any?, val windowId: Int,
     val anchor: Rect? = null,
 ) {
+    var key = key
+        private set
+    var source = source
+        private set
+
     /** true: 움직였거나 확인하지 못해 화면에 안 그림. 다시 확인하면 false. */
     var hidden = false
     /** 마지막으로 확인했을 때 rect 자리의 화면 픽셀 해시. 0 = 모름. */
@@ -38,9 +43,38 @@ class ScreenItem(
         return true
     }
 
+    /**
+     * 글에서 숫자만 바뀌었으면(남은 시간·판매량) 번역문의 숫자를 새 숫자로 갈아 끼우고 true.
+     * 번역문의 숫자가 원문 숫자와 1:1 로 대응하지 않으면 아무것도 안 바꾸고 false.
+     */
+    fun renumber(newText: String): Boolean {
+        val newKey = ScreenModel.keyOf(newText)
+        if (newKey.replace(digits, "#") != key.replace(digits, "#")) return false
+        val tr = translation
+        if (tr != null) {
+            val olds = digits.findAll(key).map { it.value }.toList()
+            val news = digits.findAll(newKey).map { it.value }.toList()
+            if (digits.findAll(tr).map { it.value }.toList().sorted() != olds.sorted()) return false
+            val map = HashMap<String, String>()
+            for (i in olds.indices) {
+                val before = map.put(olds[i], news[i])
+                if (before != null && before != news[i]) return false // 같은 숫자가 서로 다르게 바뀜
+            }
+            translation = digits.replace(tr) { map[it.value] ?: it.value }
+        }
+        key = newKey
+        source = newText
+        pixels = 0 // 글이 바뀌어 옛 픽셀과 비교하지 않음
+        return true
+    }
+
     fun takeFrom(old: ScreenItem) {
         translation = old.translation
         level = old.level
+    }
+
+    private companion object {
+        val digits = Regex("[0-9]+")
     }
 }
 
