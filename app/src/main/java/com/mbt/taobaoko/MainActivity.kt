@@ -224,18 +224,9 @@ class MainActivity : Activity() {
         keyResult.text = "시험 중…"
         scope.launch {
             val started = System.currentTimeMillis()
-            val useOnline = Zh2Ko.useOnline
-            Zh2Ko.useOnline = true
-            val ko = try {
-                Zh2Ko.forget("2026新款无线蓝牙耳机 超长续航")
-                Zh2Ko.translate("2026新款无线蓝牙耳机 超长续航")
-            } catch (e: Exception) {
-                e.message.orEmpty()
-            } finally {
-                Zh2Ko.useOnline = useOnline
-            }
-            keyResult.text = if (Zh2Ko.geminiError.isEmpty()) "성공 (${System.currentTimeMillis() - started}ms): $ko"
-            else "Gemini 실패: ${Zh2Ko.geminiError}"
+            val test = Zh2Ko.testGemini("2026新款无线蓝牙耳机 超长续航")
+            keyResult.text = if (test.ko != null) "성공 (${System.currentTimeMillis() - started}ms): ${test.ko}"
+            else "Gemini 실패: ${test.error}"
         }
     }
 
