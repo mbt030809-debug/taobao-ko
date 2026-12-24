@@ -83,6 +83,7 @@ class TranslateService : AccessibilityService() {
         private const val CHECK_MAX_MS = 1000L // 소식이 계속 와도 이 안에는 확인
         private const val CHECK_GAP_MS = 800L // 확인 사이 최소 간격
         private const val REREAD_GAP_MS = 3000L // 작은 자동 변화로 다시 읽는 최소 간격
+        private const val BLIND_MS = 1000L // 새 상자가 다른 항목을 가리면 이 뒤에 다시 읽어 가린 기준을 잡음
         private const val NO_REPLY = -1 // 창 캡처 콜백이 안 옴
         private const val TOUCH_SCROLL_MS = 1500L // 터치 뒤 이 안의 스크롤은 사용자 것
         private const val SCROLL_CHAIN_MS = 300L // 사용자 스크롤에 이 간격으로 이어지면 사용자 것
@@ -119,7 +120,7 @@ class TranslateService : AccessibilityService() {
     // anchor: 노드 칸 자리, ocr: OCR 로 확인한 글자
     private data class Src(
         val rect: Rect, val text: String, val desc: Boolean = false, val node: AccessibilityNodeInfo? = null,
-        val anchor: Rect? = null, val ocr: Boolean = false,
+        val anchor: Rect? = null, val ocr: Boolean = false, val masked: Boolean = false,
     )
 
     private lateinit var wm: WindowManager
@@ -132,6 +133,8 @@ class TranslateService : AccessibilityService() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val handler = Handler(Looper.getMainLooper())
     private val rerun = Runnable { translateScreen(manual = false) }
+    private val blindRead: Runnable = Runnable { readBlind() }
+    private var lastBlind = 0L
     private var recognizerClient: TextRecognizer? = null
     private fun recognizer(): TextRecognizer = recognizerClient
         ?: TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()).also { recognizerClient = it }
@@ -431,6 +434,7 @@ class TranslateService : AccessibilityService() {
     /** 번역 끄기·앱 전환: 예약·읽기를 멈추고 항목까지 버림. */
     private fun clear(reason: Reason, detail: String) {
         handler.removeCallbacks(rerun)
+        handler.removeCallbacks(blindRead)
         handler.removeCallbacks(pageCheck)
         changedSince = 0L
         readFails = 0
@@ -487,6 +491,34 @@ class TranslateService : AccessibilityService() {
         val delayMs = maxOf(wait, lastReread + REREAD_GAP_MS - now)
         lastReread = now + delayMs
         handler.postDelayed(rerun, delayMs)
+    }
+
+    /**
+     * 전체 캡처를 쓰는 동안: 새로 그린 상자가 다른 글을 가렸거나(가린 기준이 아직 없음),
+     * 캡처 때 있던 상자가 사라져 가렸던 자리가 드러났으면 상자를 둔 채 한 번 더 읽음.
+     */
+    private fun checkBlind(shot: List<OverlayView.Box> = emptyList()) {
+        if (windowPixels || handler.hasCallbacks(blindRead)) return
+        val boxes = overlay.drawnBoxes()
+        val fresh = model.items.any { m ->
+            if (m.node != null || m.hidden) return@any false
+            val cover = ScreenModel.covering(m.rect, boxes)
+            cover.isNotEmpty() && m.under?.boxes != cover
+        }
+        val revealed = shot.any { old -> boxes.none { it.rect == old.rect } }
+        if (!fresh && !revealed) return
+        val now = SystemClock.uptimeMillis()
+        handler.postDelayed(blindRead, maxOf(BLIND_MS, lastBlind + REREAD_GAP_MS - now))
+    }
+
+    private fun readBlind() {
+        if (!on || !inTarget || handler.hasCallbacks(rerun)) return
+        if (job?.isActive == true) {
+            handler.postDelayed(blindRead, BLIND_MS)
+            return
+        }
+        lastBlind = SystemClock.uptimeMillis()
+        translateScreen(manual = false)
     }
 
     /** 화면을 못 읽음('모름'): 상자는 두고 두 번까지만 다시 시도. */
@@ -716,7 +748,7 @@ class TranslateService : AccessibilityService() {
             if (still && fresh != null && m.renumber(fresh.text)) renumbered = true else gone.add(m)
         }
         // 글·자리가 바뀐 것이 확인됐으므로 모습이 비슷해도 되살리지 않음
-        gone.forEach { it.signature = null }
+        gone.forEach { it.forget() }
         if (gone.isNotEmpty()) remove(Reason.CHANGED, "node", only = gone)
         if (renumbered) render()
         return gone.isNotEmpty()
@@ -750,7 +782,7 @@ class TranslateService : AccessibilityService() {
 
     /**
      * 번역하지 않을 영역: 키보드와 떠 있는 창.
-     * 대상 앱의 작은 팝업은 창 캡처에 안 찍히므로, 창 캡처를 쓰는 동안에만 뺌.
+     * 대상 앱의 작은 팝업은 창 캡처에 안 찍히므로, 창 캡처를 쓰는 동안에만 뺌(팝업이 있으면 전체 캡처로 바뀜).
      */
     private fun excludedRects(ws: List<AccessibilityWindowInfo> = windows): List<Rect> = listOfNotNull(imeRect(ws)) +
         ws.filter { isFloating(it) && (windowPixels || it.root?.packageName?.toString() !in targets) }.map { bounds(it) }
@@ -758,6 +790,7 @@ class TranslateService : AccessibilityService() {
     /** 화면을 읽어 항목 모델과 비교. 같은 항목의 상자는 둔 채 바뀐 것만 갈아 끼움. */
     private fun translateScreen(manual: Boolean) {
         job?.cancel()
+        handler.removeCallbacks(blindRead)
         runMoveAt = lastMoveAt
         val run = ++runSeq
         val ws0 = windows
@@ -795,7 +828,7 @@ class TranslateService : AccessibilityService() {
                 // 캡처 방식이 바뀌면 옛 모습은 모르는 값으로 둠(같은 화면도 다를 수 있음)
                 if (shot.bmp != null && shot.window != windowPixels) {
                     windowPixels = shot.window
-                    model.items.forEach { it.signature = null }
+                    model.items.forEach { it.forget() }
                 }
                 val ws = windows
                 val excluded = excludedRects(ws) + shot.covers
@@ -813,7 +846,7 @@ class TranslateService : AccessibilityService() {
                 // 창이 바뀌었으면 옛 항목은 버림
                 if (model.items.any { it.windowId != windowId }) remove(Reason.WINDOW, "window")
                 // 화면 모습이 그대로인 자리는 노드·OCR 을 기다리지 않고 바로 되살림
-                val restored = shot.bmp?.let { restoreSame(it, shot.x, shot.y) } ?: 0
+                val restored = shot.bmp?.let { restoreSame(it, shot.x, shot.y, shot.boxes) } ?: 0
                 val nodes = withContext(Dispatchers.Default) { collectNodes(root) }
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                 val mode = if (shot.window) "창" else "전체(${shot.why})"
@@ -828,14 +861,14 @@ class TranslateService : AccessibilityService() {
                     retryRead()
                     return@launch
                 }
-                // 창 캡처는 상자를 안 숨기므로, 글·자리가 바뀐 노드 상자는 OCR 전에 지움
-                if (shot.window && !staleResult() && nodes.isNotEmpty()) hideChanged(nodes)
+                // 상자를 안 숨기고 캡처하므로, 글·자리가 바뀐 노드 상자는 OCR 전에 지움
+                if (!staleResult() && nodes.isNotEmpty()) hideChanged(nodes)
                 // 먼저: 전에 번역한 작은 글자 칸은 OCR을 기다리지 않고 바로 띄움(새 칸·자리가 바뀐 칸)
                 val maxH = 48 * resources.displayMetrics.density
                 showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH })
                 val tNodes = SystemClock.uptimeMillis()
                 val old = model.items
-                val (ocr, srcs, looks) = try {
+                val (ocr, srcs, signs) = try {
                     val lines = bmp?.let { ocrLines(it, shot.x, shot.y) }
                     if (bmp != null && lines == null && model.items.isNotEmpty()) {
                         noteHide("모름/ocr", 0)
@@ -844,10 +877,21 @@ class TranslateService : AccessibilityService() {
                     }
                     val ocr = lines.orEmpty()
                         .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
-                    val srcs = merge(nodes, ocr, hasShot = bmp != null)
+                    // 우리 상자 위에서 읽은 줄은 표시해 둠(새 항목이 되지 않음)
+                    val marked = ocr.map { if (ScreenModel.masked(it.rect, shot.boxes)) it.copy(masked = true) else it }
+                    val srcs = merge(nodes, marked, hasShot = bmp != null)
                     val rects = old.map { it.rect } + srcs.map { it.rect }
-                    val looks = bmp?.let { b -> withContext(Dispatchers.Default) { rects.associateWith { Signature.of(b, it, shot.x, shot.y) } } }.orEmpty()
-                    Triple(ocr, srcs, looks)
+                    val signs = withContext(Dispatchers.Default) {
+                        val mask = shot.boxes.map { it.rect }
+                        val looks = bmp?.let { b -> rects.associateWith { Signature.of(b, it, shot.x, shot.y, mask) } }.orEmpty()
+                        // 상자에 걸친 자리는 찍힌 그대로의 모습도 만듦(상자 아래가 바뀌었는지 보는 값)
+                        val raws = bmp?.let { b ->
+                            rects.filter { ScreenModel.covering(it, shot.boxes).isNotEmpty() }
+                                .associateWith { Signature.of(b, it, shot.x, shot.y) }
+                        }.orEmpty()
+                        looks to raws
+                    }
+                    Triple(ocr, srcs, signs)
                 } finally {
                     bmp?.recycle()
                 }
@@ -859,15 +903,17 @@ class TranslateService : AccessibilityService() {
                     .filter { it.layer > layer && it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
                     .map { bounds(it) }
                 val diff = model.update(
-                    srcs.map { s -> Seen(s.rect, s.text, s.node, windowId, s.anchor, nodeOnly = !s.ocr) },
+                    srcs.map { s -> Seen(s.rect, s.text, s.node, windowId, s.anchor, nodeOnly = !s.ocr, masked = s.masked) },
                     nodes.map { it.text }.toSet(),
                     windowId,
                     live = nodes.mapNotNull { n -> n.node?.let { it to (ScreenModel.keyOf(n.text) to n.rect) } }.toMap<Any, Pair<String, Rect>>(),
                     tolerance = tolerance,
                     close = (6 * resources.displayMetrics.density).toInt(),
-                    now = looks,
+                    now = signs.first,
                     keepable = { r -> r.centerY() >= statusBar && excluded.none { it.contains(r.centerX(), r.centerY()) } },
                     covered = { r -> above.any { Rect.intersects(it, r) } },
+                    mask = shot.boxes,
+                    raws = signs.second,
                 )
                 for (item in model.items) Zh2Ko.lookup(item.source)?.let {
                     item.offer(it.text, if (it.final) Level.FINAL else Level.DRAFT)
@@ -878,6 +924,7 @@ class TranslateService : AccessibilityService() {
                 render()
                 val dropped = drawn.count { id -> overlay.shown.none { it.id == id } }
                 if (dropped > 0) noteHide("${Reason.CHANGED}/reread", dropped)
+                checkBlind(shot.boxes)
                 // 전환 중인 화면을 보고 되살렸을 수 있어 잠시 뒤 노드로 한 번 더 확인
                 requestPageCheck(600)
                 log("단계 $mode 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes}ms (새 글 $newTexts/${srcs.size})")
@@ -914,10 +961,11 @@ class TranslateService : AccessibilityService() {
      * 숨긴 항목 중 화면 모습이 마지막 확인 때와 거의 같은 것을 바로 되살림. 되살린 수.
      * 글자를 읽기 전이라 좁은 기준(same)을 씀.
      */
-    private suspend fun restoreSame(bmp: Bitmap, x: Int, y: Int): Int {
+    private suspend fun restoreSame(bmp: Bitmap, x: Int, y: Int, boxes: List<OverlayView.Box>): Int {
         val items = model.items.filter { it.hidden && it.signature != null }
         if (items.isEmpty()) return 0
-        val now = withContext(Dispatchers.Default) { items.map { Signature.of(bmp, it.rect, x, y) } }
+        val mask = boxes.map { it.rect }
+        val now = withContext(Dispatchers.Default) { items.map { Signature.of(bmp, it.rect, x, y, mask) } }
         if (staleResult()) return 0
         var count = 0
         items.forEachIndexed { i, m ->
@@ -989,7 +1037,10 @@ class TranslateService : AccessibilityService() {
                 if (t != null && model.offer(keys[i], t, if (finals[i]) Level.FINAL else Level.DRAFT)) changed = true
             }
             // 화면을 다시 읽는 중·읽기 직전이면 옛 자리일 수 있어 그리지 않음(읽기가 끝나며 그림)
-            if (changed && job?.isActive != true && !handler.hasCallbacks(rerun)) render()
+            if (changed && job?.isActive != true && !handler.hasCallbacks(rerun)) {
+                render()
+                checkBlind()
+            }
         }
         scope.launch {
             try {
@@ -1105,11 +1156,13 @@ class TranslateService : AccessibilityService() {
 
     /**
      * 캡처 결과. x·y 는 비트맵 왼쪽 위의 화면 좌표. why 는 전체 캡처를 쓴 이유(창 캡처면 빈 글).
-     * covers 는 창 캡처에 안 찍히는 위쪽 작은 시스템 창·대상 앱 팝업 자리(번역에서 뺌).
+     * covers 는 창 캡처에 안 찍히는 위쪽 작은 시스템 창 자리(번역에서 뺌).
+     * boxes 는 비트맵에 함께 찍힌 우리 번역 상자(창 캡처는 빈 목록).
      */
     private class Shot(
         val bmp: Bitmap?, val error: Int, val x: Int = 0, val y: Int = 0,
         val window: Boolean = false, val why: String = "", val covers: List<Rect> = emptyList(),
+        val boxes: List<OverlayView.Box> = emptyList(),
     )
 
     /** 창 캡처 대상. why 가 비어 있지 않으면 창 캡처를 쓰지 않음. */
@@ -1118,7 +1171,8 @@ class TranslateService : AccessibilityService() {
     )
 
     /**
-     * 대상 앱 창이 하나이고 그 위를 가리는 큰 창이 없을 때만 창 캡처.
+     * 대상 앱 창이 하나이고 그 위에 대상 앱 팝업이나 큰 창이 없을 때만 창 캡처.
+     * 대상 앱 팝업이 있으면 그 글도 번역하도록 전체 캡처.
      * 창 캡처에는 대화상자·팝업·알림 같은 다른 창이 안 찍혀, 가려진 글의 번역이 그 위에 뜰 수 있음.
      */
     private fun windowAim(ws: List<AccessibilityWindowInfo> = windows): Aim {
@@ -1136,8 +1190,8 @@ class TranslateService : AccessibilityService() {
             val r = bounds(w)
             if (!Rect.intersects(r, area)) continue
             if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                if (isFloating(w)) { // 대상 앱 팝업은 창 캡처에 안 찍혀 그 자리를 뺌. 다른 앱 것은 excludedRects 가 뺌
-                    if (w.root?.packageName?.toString() in targets) covers.add(r)
+                if (isFloating(w)) { // 다른 앱 것은 excludedRects 가 뺌
+                    if (w.root?.packageName?.toString() in targets) return Aim("대상 앱 팝업")
                     continue
                 }
                 return Aim("위에 다른 앱 창")
@@ -1149,7 +1203,7 @@ class TranslateService : AccessibilityService() {
         return Aim("", target.id, area, covers)
     }
 
-    /** 창 캡처(Android 14+)를 먼저 쓰고, 안 되면 상자를 숨기고 전체 화면 캡처. */
+    /** 창 캡처(Android 14+)를 먼저 쓰고, 안 되면 상자를 둔 채 전체 화면 캡처(찍힌 상자 자리를 함께 돌려줌). */
     private suspend fun capture(): Shot {
         var why = "Android 14 미만"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1177,15 +1231,10 @@ class TranslateService : AccessibilityService() {
                 }
             }
         }
-        // 상자가 떠 있을 때만 감추고 기다림(캡처에 안 찍히게). 없으면 바로 캡처
-        val full = try {
-            val wait = overlay.shown.isNotEmpty()
-            if (wait) noteHide("임시/full-capture($why)", overlay.shown.size)
-            if (model.items.isNotEmpty()) overlay.visibility = View.INVISIBLE // 캡처 중에 온 번역도 안 찍히게
-            if (wait) delay(80)
-            withRetry { screenshot() }
-        } finally { overlay.visibility = View.VISIBLE }
-        return Shot(full.bmp, full.error, why = why)
+        // 상자는 숨기지 않음. 요청 직전과 직후의 상자를 모두 찍힌 것으로 봄
+        val before = overlay.drawnBoxes()
+        val full = withRetry { screenshot() }
+        return Shot(full.bmp, full.error, why = why, boxes = (before + overlay.drawnBoxes()).distinct())
     }
 
     /** 캡처는 0.33초에 한 번만 됨. 너무 빨리 부른 경우(코드 3)는 잠깐 쉬고 다시(최대 3번). */

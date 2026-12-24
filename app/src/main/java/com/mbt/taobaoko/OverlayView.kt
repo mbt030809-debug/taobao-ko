@@ -16,6 +16,9 @@ import kotlin.math.min
 class OverlayView(ctx: Context) : View(ctx) {
     data class Item(val id: Int, val rect: Rect, val text: String)
 
+    /** 실제로 그린 번역 상자. rect 는 화면 좌표. 글이 같고 자리가 같으면 찍히는 모습도 같음. */
+    data class Box(val rect: Rect, val text: String)
+
     companion object {
         /** 원문 자리 r(아래 주석 높이 pad 포함)이 area 에 걸치는지. */
         fun touches(r: Rect, area: Rect, pad: Int) =
@@ -39,6 +42,13 @@ class OverlayView(ctx: Context) : View(ctx) {
     private val loc = IntArray(2)
 
     val shown get() = items
+
+    /** 지금 그려 둔 상자들(onDraw 의 배경 자리, 글자 번짐 여유 포함). 전체 캡처에는 이 자리가 함께 찍힘. */
+    fun drawnBoxes(): List<Box> = items.mapIndexed { i, it ->
+        val r = it.rect
+        val right = r.left + ceil(boxWidths[i] + 2 * dp).toInt() + 1
+        Box(Rect(r.left - 1, r.bottom, right, r.bottom + layouts[i].height + ceil(dp).toInt()), it.text)
+    }
 
     fun setExcludeRects(rects: List<Rect>) {
         if (excludeRects != rects) {
