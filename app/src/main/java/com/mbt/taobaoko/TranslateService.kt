@@ -2,6 +2,7 @@ package com.mbt.taobaoko
 
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -78,6 +81,7 @@ class TranslateService : AccessibilityService() {
         private const val CHECK_MAX_MS = 1000L // 소식이 계속 와도 이 안에는 확인
         private const val CHECK_GAP_MS = 800L // 확인 사이 최소 간격
         private const val REREAD_GAP_MS = 3000L // 작은 자동 변화로 다시 읽는 최소 간격
+        private const val NO_REPLY = -1 // 창 캡처 콜백이 안 옴
         private val digits = Regex("[0-9]+")
     }
 
@@ -108,6 +112,7 @@ class TranslateService : AccessibilityService() {
     private var on = false
     private var inTarget = false
     private val model = ScreenModel() // 지금 화면의 글자 항목과 번역
+    private var windowPixels = false // 항목의 픽셀 해시를 창 캡처로 만들었는지(전체 캡처 해시와 비교하지 않음)
     private var lastCheck = 0L
     private var lastReread = 0L
     private var changedSince = 0L // 아직 확인 안 한 '내용 바뀜'이 처음 온 시각 (0 = 없음)
@@ -626,17 +631,11 @@ class TranslateService : AccessibilityService() {
                     status("번역 모델 준비됨", toast = true)
                     button.text = "…"
                 }
-                // 상자가 떠 있을 때만 감추고 기다림(캡처에 안 찍히게). 없으면 바로 캡처
-                val shot = try {
-                    val wait = overlay.shown.isNotEmpty()
-                    if (model.items.isNotEmpty()) overlay.visibility = View.INVISIBLE // 캡처 중에 온 번역도 안 찍히게
-                    if (wait) delay(80)
-                    screenshotWithRetry()
-                } finally { overlay.visibility = View.VISIBLE }
+                val shot = capture()
                 shotBmp = shot.bmp
                 val tShot = SystemClock.uptimeMillis()
                 val ws = windows
-                val excluded = excludedRects(ws)
+                val excluded = excludedRects(ws) + shot.covers
                 val statusBar = wm.currentWindowMetrics.windowInsets
                     .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
                 overlay.setExcludeRects(excluded)
@@ -644,24 +643,32 @@ class TranslateService : AccessibilityService() {
                 val windowId = root?.windowId ?: -1
                 // 창이 바뀌었으면 옛 항목은 버림
                 if (model.items.any { it.windowId != windowId }) dropItems()
+                // 캡처 방식이 바뀌면 옛 해시는 모르는 값으로 둠(같은 화면도 해시가 다를 수 있음)
+                if (shot.bmp != null && shot.window != windowPixels) {
+                    windowPixels = shot.window
+                    model.items.forEach { it.pixels = 0 }
+                }
                 // 화면 픽셀이 그대로인 자리는 노드·OCR 을 기다리지 않고 바로 되살림
-                val restored = shot.bmp?.let { restoreSame(it) } ?: 0
+                val restored = shot.bmp?.let { restoreSame(it, shot.x, shot.y) } ?: 0
                 val nodes = root?.let { r -> withContext(Dispatchers.Default) { collectNodes(r) } }.orEmpty()
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
-                val capture = shot.bmp?.let { ", 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
-                    ?: ", 캡처 실패(코드 ${shot.error})"
+                val mode = if (shot.window) "창" else "전체(${shot.why})"
+                val capture = shot.bmp?.let { ", $mode 캡처 ${it.width}x${it.height}/화면 ${screenW}x$screenH" }
+                    ?: ", $mode 캡처 실패(코드 ${shot.error})"
                 val bmp = shot.bmp
+                // 창 캡처는 상자를 안 숨기므로, 글·자리가 바뀐 노드 상자는 OCR 전에 지움
+                if (shot.window && !staleResult()) hideChanged(nodes)
                 // 먼저: 전에 번역한 작은 글자 칸은 OCR을 기다리지 않고 바로 띄움(새 칸·자리가 바뀐 칸)
                 val maxH = 48 * resources.displayMetrics.density
                 showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH })
                 val tNodes = SystemClock.uptimeMillis()
                 val old = model.items
                 val (ocr, srcs, pixels) = try {
-                    val ocr = bmp?.let { ocrLines(it) }.orEmpty()
+                    val ocr = bmp?.let { ocrLines(it, shot.x, shot.y) }.orEmpty()
                         .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                     val srcs = merge(nodes, ocr, hasShot = bmp != null)
                     val rects = old.map { it.rect } + srcs.map { it.rect }
-                    val pixels = bmp?.let { b -> withContext(Dispatchers.Default) { rects.associateWith { pixelHash(b, it) } } }.orEmpty()
+                    val pixels = bmp?.let { b -> withContext(Dispatchers.Default) { rects.associateWith { pixelHash(b, it, shot.x, shot.y) } } }.orEmpty()
                     Triple(ocr, srcs, pixels)
                 } finally {
                     bmp?.recycle()
@@ -686,7 +693,7 @@ class TranslateService : AccessibilityService() {
                 render()
                 // 전환 중인 화면을 보고 되살렸을 수 있어 잠시 뒤 노드로 한 번 더 확인
                 requestPageCheck(600)
-                log("단계 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes}ms (새 글 $newTexts/${srcs.size})")
+                log("단계 $mode 캡처 ${tShot - started} · 칸 ${tNodes - tShot} · OCR ${tOcr - tNodes}ms (새 글 $newTexts/${srcs.size})")
                 log("비교 먼저 복원 $restored · 유지 ${diff.kept} · 이동 ${diff.moved} · 추가 ${diff.added} · 삭제 ${diff.removed}")
                 val app = root?.packageName ?: "대상 앱 창 못 찾음"
                 var asked = 0
@@ -716,10 +723,10 @@ class TranslateService : AccessibilityService() {
     }
 
     /** 숨긴 항목 중 화면 픽셀이 마지막 확인 때와 같은 것을 바로 되살림. 되살린 수. */
-    private suspend fun restoreSame(bmp: Bitmap): Int {
+    private suspend fun restoreSame(bmp: Bitmap, x: Int, y: Int): Int {
         val items = model.items.filter { it.hidden && it.pixels != 0 }
         if (items.isEmpty()) return 0
-        val now = withContext(Dispatchers.Default) { items.map { pixelHash(bmp, it.rect) } }
+        val now = withContext(Dispatchers.Default) { items.map { pixelHash(bmp, it.rect, x, y) } }
         if (staleResult()) return 0
         var count = 0
         items.forEachIndexed { i, m ->
@@ -732,8 +739,9 @@ class TranslateService : AccessibilityService() {
         return count
     }
 
-    private fun pixelHash(bmp: Bitmap, r: Rect): Int {
-        val c = Rect(r)
+    /** r 은 화면 좌표, x·y 는 비트맵 왼쪽 위의 화면 좌표. */
+    private fun pixelHash(bmp: Bitmap, r: Rect, x: Int, y: Int): Int {
+        val c = Rect(r).apply { offset(-x, -y) }
         if (!c.intersect(0, 0, bmp.width, bmp.height)) return 0
         val px = IntArray(c.width() * c.height())
         bmp.getPixels(px, 0, c.width(), c.left, c.top, c.width(), c.height())
@@ -908,46 +916,132 @@ class TranslateService : AccessibilityService() {
         return out
     }
 
-    private class Shot(val bmp: Bitmap?, val error: Int)
+    /**
+     * 캡처 결과. x·y 는 비트맵 왼쪽 위의 화면 좌표. why 는 전체 캡처를 쓴 이유(창 캡처면 빈 글).
+     * covers 는 창 캡처에 안 찍히는 위쪽 작은 시스템 창 자리(번역에서 뺌).
+     */
+    private class Shot(
+        val bmp: Bitmap?, val error: Int, val x: Int = 0, val y: Int = 0,
+        val window: Boolean = false, val why: String = "", val covers: List<Rect> = emptyList(),
+    )
 
-    /** 캡처는 0.33초에 한 번만 됨. 너무 빨리 부른 경우(코드 3)는 잠깐 쉬고 다시. */
-    private suspend fun screenshotWithRetry(): Shot {
-        var shot = screenshot()
+    /** 창 캡처 대상. why 가 비어 있지 않으면 창 캡처를 쓰지 않음. */
+    private class Aim(
+        val why: String, val id: Int = -1, val bounds: Rect = Rect(), val covers: List<Rect> = emptyList(),
+    )
+
+    /**
+     * 대상 앱 창이 하나이고 그 위를 가리는 큰 창이 없을 때만 창 캡처.
+     * 창 캡처에는 대화상자·팝업·알림 같은 다른 창이 안 찍혀, 가려진 글의 번역이 그 위에 뜰 수 있음.
+     */
+    private fun windowAim(ws: List<AccessibilityWindowInfo> = windows): Aim {
+        val apps = ws.filter {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName?.toString() in targets
+        }
+        if (apps.size != 1) return Aim("대상 창 ${apps.size}개")
+        val target = apps[0]
+        val area = bounds(target)
+        val covers = ArrayList<Rect>()
+        for (w in ws) {
+            if (w.layer <= target.layer || w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue // 키보드는 excludedRects 가 뺌
+            val r = bounds(w)
+            if (!Rect.intersects(r, area)) continue
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                if (isFloating(w)) continue // excludedRects 가 뺌
+                return Aim("위에 다른 앱 창")
+            }
+            // 상태 표시줄·내비게이션 바처럼 얇거나 작은 창은 그 자리만 뺌
+            if (r.width() > screenW / 10 && r.height() > screenH / 10) return Aim("위에 시스템 창")
+            covers.add(r)
+        }
+        return Aim("", target.id, area, covers)
+    }
+
+    /** 창 캡처(Android 14+)를 먼저 쓰고, 안 되면 상자를 숨기고 전체 화면 캡처. */
+    private suspend fun capture(): Shot {
+        var why = "Android 14 미만"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val aim = windowAim()
+            why = aim.why
+            if (why.isEmpty()) {
+                val shot = withRetry { windowScreenshot(aim.id) }
+                val bmp = shot.bmp
+                if (bmp == null) {
+                    why = if (shot.error == NO_REPLY) "응답 없음" else "오류 ${shot.error}"
+                } else {
+                    val after = windowAim() // 캡처하는 동안 창이 바뀌었을 수 있음
+                    why = when {
+                        after.why.isNotEmpty() -> after.why
+                        after.id != aim.id || after.bounds != aim.bounds -> "창이 바뀜"
+                        // 그림자 여백·확대 축소가 있는 창은 좌표를 맞출 수 없음
+                        abs(bmp.width - aim.bounds.width()) > 2 || abs(bmp.height - aim.bounds.height()) > 2 ->
+                            "크기 다름 ${bmp.width}x${bmp.height}"
+                        else -> ""
+                    }
+                    if (why.isEmpty()) {
+                        return Shot(bmp, 0, aim.bounds.left, aim.bounds.top, window = true, covers = after.covers)
+                    }
+                    bmp.recycle()
+                }
+            }
+        }
+        // 상자가 떠 있을 때만 감추고 기다림(캡처에 안 찍히게). 없으면 바로 캡처
+        val full = try {
+            val wait = overlay.shown.isNotEmpty()
+            if (model.items.isNotEmpty()) overlay.visibility = View.INVISIBLE // 캡처 중에 온 번역도 안 찍히게
+            if (wait) delay(80)
+            withRetry { screenshot() }
+        } finally { overlay.visibility = View.VISIBLE }
+        return Shot(full.bmp, full.error, why = why)
+    }
+
+    /** 캡처는 0.33초에 한 번만 됨. 너무 빨리 부른 경우(코드 3)는 잠깐 쉬고 다시(최대 3번). */
+    private suspend fun withRetry(take: suspend () -> Shot): Shot {
+        var shot = take()
         var tries = 0
         while (shot.error == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && tries++ < 3) {
             delay(120)
-            shot = screenshot()
+            shot = take()
         }
         return shot
     }
 
     /** 결제 화면 등 캡처가 막힌 곳이면 bmp=null (그때는 글자 노드만 번역). */
     private suspend fun screenshot(): Shot = suspendCancellableCoroutine { cont ->
-        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : AccessibilityService.TakeScreenshotCallback {
-            override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
-                val hb = r.hardwareBuffer
-                val bmp = try {
-                    Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
-                } catch (e: OutOfMemoryError) {
-                    null
-                } finally {
-                    hb.close()
-                }
-                if (!cont.isActive) {
-                    bmp?.recycle()
-                    return
-                }
-                cont.resume(Shot(bmp, 0))
-            }
-            override fun onFailure(code: Int) = cont.resume(Shot(null, code))
-        })
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, shotCallback { cont.resume(it) })
     }
 
-    private suspend fun ocrLines(bmp: Bitmap): List<Src> = try {
+    /** 대상 창만 캡처(우리 상자는 안 찍힘). 앱이 응답하지 않으면 1초 뒤 포기. */
+    @TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun windowScreenshot(windowId: Int): Shot = withTimeoutOrNull(1000L) {
+        suspendCancellableCoroutine<Shot> { cont ->
+            takeScreenshotOfWindow(windowId, mainExecutor, shotCallback { cont.resume(it) })
+        }
+    } ?: Shot(null, NO_REPLY)
+
+    /** done 은 한 번만 불림. 기다리는 쪽이 취소됐으면 비트맵은 GC 가 치움. */
+    private fun shotCallback(done: (Shot) -> Unit) = object : AccessibilityService.TakeScreenshotCallback {
+        override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+            val hb = r.hardwareBuffer
+            val bmp = try {
+                Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (e: OutOfMemoryError) {
+                null
+            } finally {
+                hb.close()
+            }
+            done(Shot(bmp, 0))
+        }
+        override fun onFailure(errorCode: Int) = done(Shot(null, errorCode))
+    }
+
+    /** x·y 는 비트맵 왼쪽 위의 화면 좌표. 결과는 화면 좌표. */
+    private suspend fun ocrLines(bmp: Bitmap, x: Int, y: Int): List<Src> = try {
         recognizer().process(InputImage.fromBitmap(bmp, 0)).await()
             .textBlocks.flatMap { it.lines }
             .filter { hasChinese(it.text) && it.boundingBox != null }
-            .map { Src(it.boundingBox!!, it.text, ocr = true) }
+            .map { Src(Rect(it.boundingBox!!).apply { offset(x, y) }, it.text, ocr = true) }
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         emptyList()
