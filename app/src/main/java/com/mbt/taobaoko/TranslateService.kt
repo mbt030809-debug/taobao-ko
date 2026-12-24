@@ -142,7 +142,7 @@ class TranslateService : AccessibilityService() {
     private var on = false
     private var inTarget = false
     private val model = ScreenModel() // 지금 화면의 글자 항목과 번역
-    private var windowPixels = false // 항목의 픽셀 해시를 창 캡처로 만들었는지(전체 캡처 해시와 비교하지 않음)
+    private var windowPixels = false // 항목의 모습(서명)을 창 캡처로 만들었는지(전체 캡처와 비교하지 않음)
     private var lastCheck = 0L
     private var lastReread = 0L
     private var changedSince = 0L // 아직 확인 안 한 '내용 바뀜'이 처음 온 시각 (0 = 없음)
@@ -715,6 +715,8 @@ class TranslateService : AccessibilityService() {
             if (still && key == m.key) continue
             if (still && fresh != null && m.renumber(fresh.text)) renumbered = true else gone.add(m)
         }
+        // 글·자리가 바뀐 것이 확인됐으므로 모습이 비슷해도 되살리지 않음
+        gone.forEach { it.signature = null }
         if (gone.isNotEmpty()) remove(Reason.CHANGED, "node", only = gone)
         if (renumbered) render()
         return gone.isNotEmpty()
@@ -790,10 +792,10 @@ class TranslateService : AccessibilityService() {
                 val shot = capture()
                 shotBmp = shot.bmp
                 val tShot = SystemClock.uptimeMillis()
-                // 캡처 방식이 바뀌면 옛 해시는 모르는 값으로 둠(같은 화면도 해시가 다를 수 있음)
+                // 캡처 방식이 바뀌면 옛 모습은 모르는 값으로 둠(같은 화면도 다를 수 있음)
                 if (shot.bmp != null && shot.window != windowPixels) {
                     windowPixels = shot.window
-                    model.items.forEach { it.pixels = 0 }
+                    model.items.forEach { it.signature = null }
                 }
                 val ws = windows
                 val excluded = excludedRects(ws) + shot.covers
@@ -810,7 +812,7 @@ class TranslateService : AccessibilityService() {
                 val windowId = root.windowId.takeIf { it != -1 } ?: model.items.firstOrNull()?.windowId ?: -1
                 // 창이 바뀌었으면 옛 항목은 버림
                 if (model.items.any { it.windowId != windowId }) remove(Reason.WINDOW, "window")
-                // 화면 픽셀이 그대로인 자리는 노드·OCR 을 기다리지 않고 바로 되살림
+                // 화면 모습이 그대로인 자리는 노드·OCR 을 기다리지 않고 바로 되살림
                 val restored = shot.bmp?.let { restoreSame(it, shot.x, shot.y) } ?: 0
                 val nodes = withContext(Dispatchers.Default) { collectNodes(root) }
                     .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
@@ -819,7 +821,7 @@ class TranslateService : AccessibilityService() {
                     ?: ", $mode 캡처 실패(코드 ${shot.error})"
                 val bmp = shot.bmp
                 // 캡처 실패는 '모름': 캡처로 확인했던 상자는 두고 다시 시도(계속 막힌 화면이면 글자 노드만 번역)
-                if (bmp == null && model.items.any { it.pixels != 0 && (!it.hidden || readFails < 2) }) {
+                if (bmp == null && model.items.any { it.signature != null && (!it.hidden || readFails < 2) }) {
                     if (!staleResult() && nodes.isNotEmpty()) hideChanged(nodes)
                     noteHide("모름/capture", 0)
                     status("${root.packageName}: 상자 유지$capture", toast = false)
@@ -833,7 +835,7 @@ class TranslateService : AccessibilityService() {
                 showKnown(nodes.filter { !it.desc && it.rect.height() <= maxH })
                 val tNodes = SystemClock.uptimeMillis()
                 val old = model.items
-                val (ocr, srcs, pixels) = try {
+                val (ocr, srcs, looks) = try {
                     val lines = bmp?.let { ocrLines(it, shot.x, shot.y) }
                     if (bmp != null && lines == null && model.items.isNotEmpty()) {
                         noteHide("모름/ocr", 0)
@@ -844,23 +846,28 @@ class TranslateService : AccessibilityService() {
                         .filter { it.rect.centerY() >= statusBar && excluded.none { x -> x.contains(it.rect.centerX(), it.rect.centerY()) } }
                     val srcs = merge(nodes, ocr, hasShot = bmp != null)
                     val rects = old.map { it.rect } + srcs.map { it.rect }
-                    val pixels = bmp?.let { b -> withContext(Dispatchers.Default) { rects.associateWith { pixelHash(b, it, shot.x, shot.y) } } }.orEmpty()
-                    Triple(ocr, srcs, pixels)
+                    val looks = bmp?.let { b -> withContext(Dispatchers.Default) { rects.associateWith { Signature.of(b, it, shot.x, shot.y) } } }.orEmpty()
+                    Triple(ocr, srcs, looks)
                 } finally {
                     bmp?.recycle()
                 }
                 val tOcr = SystemClock.uptimeMillis()
                 if (staleResult()) { log("낡은 화면 버림"); return@launch }
-                // 픽셀이 그대로인 그림 속 글자는 OCR 이 다르게 읽어도 전에 읽은 글을 씀(다시 번역하지 않게)
-                val before = old.filter { it.pixels != 0 }.associateBy { it.rect }
+                // 대상 창 위에 있는 다른 창(우리 상자 제외)
+                val layer = ws.firstOrNull { it.id == windowId }?.layer
+                val above = if (layer == null) emptyList() else ws
+                    .filter { it.layer > layer && it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+                    .map { bounds(it) }
                 val diff = model.update(
-                    srcs.map { s ->
-                        val same = before[s.rect]?.takeIf { s.node == null && it.node == null && it.pixels == pixels[s.rect] }
-                        Seen(s.rect, same?.source ?: s.text, s.node, windowId, s.anchor, nodeOnly = !s.ocr)
-                    },
+                    srcs.map { s -> Seen(s.rect, s.text, s.node, windowId, s.anchor, nodeOnly = !s.ocr) },
                     nodes.map { it.text }.toSet(),
+                    windowId,
+                    live = nodes.mapNotNull { n -> n.node?.let { it to (ScreenModel.keyOf(n.text) to n.rect) } }.toMap<Any, Pair<String, Rect>>(),
                     tolerance = tolerance,
-                    pixels = pixels,
+                    close = (6 * resources.displayMetrics.density).toInt(),
+                    now = looks,
+                    keepable = { r -> r.centerY() >= statusBar && excluded.none { it.contains(r.centerX(), r.centerY()) } },
+                    covered = { r -> above.any { Rect.intersects(it, r) } },
                 )
                 for (item in model.items) Zh2Ko.lookup(item.source)?.let {
                     item.offer(it.text, if (it.final) Level.FINAL else Level.DRAFT)
@@ -903,15 +910,20 @@ class TranslateService : AccessibilityService() {
         }
     }
 
-    /** 숨긴 항목 중 화면 픽셀이 마지막 확인 때와 같은 것을 바로 되살림. 되살린 수. */
+    /**
+     * 숨긴 항목 중 화면 모습이 마지막 확인 때와 거의 같은 것을 바로 되살림. 되살린 수.
+     * 글자를 읽기 전이라 좁은 기준(same)을 씀.
+     */
     private suspend fun restoreSame(bmp: Bitmap, x: Int, y: Int): Int {
-        val items = model.items.filter { it.hidden && it.pixels != 0 }
+        val items = model.items.filter { it.hidden && it.signature != null }
         if (items.isEmpty()) return 0
-        val now = withContext(Dispatchers.Default) { items.map { pixelHash(bmp, it.rect, x, y) } }
+        val now = withContext(Dispatchers.Default) { items.map { Signature.of(bmp, it.rect, x, y) } }
         if (staleResult()) return 0
         var count = 0
         items.forEachIndexed { i, m ->
-            if (now[i] == m.pixels) {
+            val before = m.signature
+            val after = now[i]
+            if (before != null && after != null && before.same(after)) {
                 m.hidden = false
                 if (m.translation != null) count++
             }
@@ -920,26 +932,18 @@ class TranslateService : AccessibilityService() {
         return count
     }
 
-    /** r 은 화면 좌표, x·y 는 비트맵 왼쪽 위의 화면 좌표. */
-    private fun pixelHash(bmp: Bitmap, r: Rect, x: Int, y: Int): Int {
-        val c = Rect(r).apply { offset(-x, -y) }
-        if (!c.intersect(0, 0, bmp.width, bmp.height)) return 0
-        val px = IntArray(c.width() * c.height())
-        bmp.getPixels(px, 0, c.width(), c.left, c.top, c.width(), c.height())
-        return (px.contentHashCode() * 31 + c.width()) * 31 + c.height()
-    }
-
     /**
      * 사전·캐시에 있는 번역만 곧바로 띄움(OCR 안 기다림). 미리보기라 모델에는 안 넣고 id 는 음수.
-     * 되살린 상자는 그대로 둠. 자리가 그대로인데 못 되살린 칸은 확인 전이라 띄우지 않음.
+     * 되살린 상자는 그대로 둠. 항목이 있는 자리에는 띄우지 않음(상자가 두 자리를 오가지 않게).
      */
     private fun showKnown(src: List<Src>) {
         val held = model.items
         val visible = overlayItems()
         val items = src.mapIndexedNotNull { i, s ->
             val taken = held.any { m ->
-                (m.node == s.node && m.anchor != null && ScreenModel.near(s.rect, m.anchor, tolerance)) ||
-                    (!m.hidden && Rect.intersects(m.rect, s.rect))
+                val anchor = m.anchor
+                (m.node == s.node && anchor != null && ScreenModel.near(s.rect, anchor, tolerance)) ||
+                    Rect.intersects(m.rect, s.rect)
             }
             if (taken) return@mapIndexedNotNull null
             val t = Zh2Ko.lookup(s.text)?.text ?: return@mapIndexedNotNull null
