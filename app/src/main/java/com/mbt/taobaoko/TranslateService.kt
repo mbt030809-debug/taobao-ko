@@ -76,6 +76,7 @@ class TranslateService : AccessibilityService() {
             android.util.Log.d("tbko", line)
         }
         private const val SETTLE_MS = 250L // 마지막 움직임 뒤 이만큼 조용하면 다시 번역 (스크롤 이벤트 간격 0.1초보다 길게)
+        const val KEY_USER_OFF = "userOff" // '한' 버튼으로 직접 끔. 다시 켤 때까지 자동 번역이 켜지 않음
         const val KEY_AUTO = "auto" // 앱 열면 바로 번역 + 화면 바뀌면 다시 번역
         const val KEY_ONLINE = "online" // 고품질 온라인 번역 우선 사용
         const val KEY_GEMINI = "geminiKey"
@@ -344,6 +345,7 @@ class TranslateService : AccessibilityService() {
 
     private fun toggle() {
         on = !on
+        prefs.edit().putBoolean(KEY_USER_OFF, !on).apply()
         paintButton()
         if (on) translateScreen(manual = true) else clear(Reason.OFF, "off")
     }
@@ -551,7 +553,7 @@ class TranslateService : AccessibilityService() {
         engButton.visibility = vis
         if (value) {
             keepButtonOnScreen()
-            if (prefs.getBoolean(KEY_AUTO, true)) on = true
+            if (prefs.getBoolean(KEY_AUTO, true)) on = !prefs.getBoolean(KEY_USER_OFF, false)
             paintButton()
             if (on) rereadNow(300)
         } else {

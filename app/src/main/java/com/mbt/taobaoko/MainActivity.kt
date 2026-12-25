@@ -41,7 +41,7 @@ class MainActivity : Activity() {
                 2. [접근성 설정 열기] → 설치된 앱 → 타오바오 번역 켜기
                    · '제한된 설정' 안내가 뜨면: 설정 > 애플리케이션 > 타오바오 번역 > 오른쪽 위 ⋮ > 제한된 설정 허용 후 다시 켜기
                 3. [번역할 앱 고르기]에서 앱을 고르고 그 앱을 열면 오른쪽 아래에 '한'·'영' 버튼이 뜸
-                   · '한' 짧게 누르기: 번역 켜기/끄기 (파랑 = 켜짐, 번역 중 '…', 모델 받는 중 '↓')
+                   · '한' 짧게 누르기: 번역 켜기/끄기 (끄면 다시 누를 때까지 꺼져 있음, 파랑 = 켜짐, 번역 중 '…', 모델 받는 중 '↓')
                    · '한' 꾹 누르기: 진동 후 끌어서 위치 이동 ('영' 버튼도 함께 이동, 자리 기억)
                    · '영' 누르기: 입력창에 적은 한글을 영어로 바꿔 넣기 (직접 입력이 안 되는 창은 클립보드에 복사)
                    · 번역 위를 눌러도 아래 앱 버튼이 눌림
@@ -65,7 +65,11 @@ class MainActivity : Activity() {
         val auto = Switch(this).apply {
             text = "자동 번역 (앱 열면 바로, 페이지 바뀌면 다시)"
             isChecked = prefs.getBoolean(TranslateService.KEY_AUTO, true)
-            setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean(TranslateService.KEY_AUTO, v).apply() }
+            setOnCheckedChangeListener { _, v ->
+                prefs.edit().putBoolean(TranslateService.KEY_AUTO, v).apply {
+                    if (v) remove(TranslateService.KEY_USER_OFF) // 자동 번역을 새로 켜면 버튼으로 끈 기록은 지움
+                }.apply()
+            }
         }
         val online = Switch(this).apply {
             text = "고품질 온라인 번역 (안 되면 오프라인 모델 자동 사용)"
